@@ -67,6 +67,7 @@ class BluetoothKeyController(
     private var timeout: Runnable? = null
     private var configurationTracker = BleConfigurationTracker()
     private var configurationCallback: (() -> Unit)? = null
+    internal var onVehicleLockEvent: ((BleLockAction) -> Unit)? = null
     private var sessionIsCurrent: () -> Boolean = { true }
     private var preferredAddress: String? = null
     private var lastControlTimestamp = 0L
@@ -667,11 +668,13 @@ class BluetoothKeyController(
                         val actionDesc = if (event.action == BleLockAction.LOCK) "车门上锁" else "车门解锁"
                         recordDiagnostic(BleDiagnosticEvent.COMMAND_EVENT, event.action?.commandId, event.trigger,
                             extra = "车辆事件=$actionDesc · 触发源=${event.trigger}")
-                        command.pending?.let { action ->
-                            if (event.confirms(action) && command.writeStarted) {
-                                confirmedEvent = action
-                                finishCommand()
-                            }
+                        val activePending = command.pending
+                        if (activePending != null && event.confirms(activePending) && command.writeStarted) {
+                            confirmedEvent = activePending
+                            finishCommand()
+                        } else {
+                            // 被动事件（门把手按钮、远离自动锁车、靠近自动解锁等）：即时通知上层同步桌面小组件与磁贴
+                            event.action?.let { onVehicleLockEvent?.invoke(it) }
                         }
                     }
                     is BleEvent.Rejected -> {

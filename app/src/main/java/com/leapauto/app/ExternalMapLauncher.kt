@@ -84,6 +84,6 @@ object ExternalMapLauncher {
         context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
-    private const val APP_NAME = "零跑智控"
+    private const val APP_NAME = "离谱汽车"
     private const val PACKAGE_NAME = "com.leapauto.app"
 }

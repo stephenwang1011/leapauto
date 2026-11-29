@@ -163,6 +163,8 @@ class CompactWidgetSpecTest {
         assertTrue(layout.contains("android:id=\"@+id/btnWCLock\""))
         assertTrue(layout.contains("android:id=\"@+id/btnWCAc\""))
         assertTrue(layout.contains("android:layout_height=\"44dp\""))
+        assertTrue(layout.contains("android:layout_marginTop=\"8dp\""))
+        assertTrue(layout.contains("android:layout_marginBottom=\"8dp\""))
         assertTrue(layout.contains("android:maxLines=\"1\""))
     }
 

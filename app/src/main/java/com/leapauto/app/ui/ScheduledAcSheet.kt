@@ -72,10 +72,26 @@ internal fun ScheduledAcPageContent(
     fanRange: IntRange,
     onConfirm: (ScheduledAcPlan) -> Unit,
     onCancel: (ScheduledAcPlan) -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    showLeftRearHeating: Boolean = true,
+    showLeftRearVent: Boolean = true,
+    showRightRearHeating: Boolean = true,
+    showRightRearVent: Boolean = true,
+    rearAvailabilityKnown: Boolean = true
 ) {
+    fun sanitizeRearSeats(plan: ScheduledAcPlan): ScheduledAcPlan {
+        if (!rearAvailabilityKnown) return plan
+        return plan.copy(
+            leftRearHeating = showLeftRearHeating && plan.leftRearHeating,
+            leftRearVent = showLeftRearVent && plan.leftRearVent,
+            rightRearHeating = showRightRearHeating && plan.rightRearHeating,
+            rightRearVent = showRightRearVent && plan.rightRearVent
+        )
+    }
+
     var draft by remember {
-        mutableStateOf(if (initialPlan.mode == ScheduledAcMode.AUTO) initialPlan.copy(mode = ScheduledAcMode.HOT) else initialPlan)
+        val base = if (initialPlan.mode == ScheduledAcMode.AUTO) initialPlan.copy(mode = ScheduledAcMode.HOT) else initialPlan
+        mutableStateOf(sanitizeRearSeats(base))
     }
     var lastSyncedWindLevel by remember {
         mutableIntStateOf(draft.windLevel.coerceIn(fanRange))
@@ -91,7 +107,8 @@ internal fun ScheduledAcPageContent(
         loadFailed = false
         try {
             val loaded = onLoad()
-            draft = if (loaded.mode == ScheduledAcMode.AUTO) loaded.copy(mode = ScheduledAcMode.HOT) else loaded
+            val normalized = if (loaded.mode == ScheduledAcMode.AUTO) loaded.copy(mode = ScheduledAcMode.HOT) else loaded
+            draft = sanitizeRearSeats(normalized)
             lastSyncedWindLevel = draft.windLevel.coerceIn(fanRange)
             draftDays = ChargePlanCyclesHelper.parseToDaySet(draft.days)
         } catch (e: CancellationException) {
@@ -111,9 +128,10 @@ internal fun ScheduledAcPageContent(
     val hairlineColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.20f)
 
     fun syncIfEnabled(updatedDraft: ScheduledAcPlan, currentDays: Set<Int> = draftDays) {
-        draft = updatedDraft
-        lastSyncedWindLevel = updatedDraft.windLevel.coerceIn(fanRange)
-        onConfirm(updatedDraft.copy(days = ChargePlanCyclesHelper.toVehicleMask(currentDays)))
+        val sanitized = sanitizeRearSeats(updatedDraft)
+        draft = sanitized
+        lastSyncedWindLevel = sanitized.windLevel.coerceIn(fanRange)
+        onConfirm(sanitized.copy(days = ChargePlanCyclesHelper.toVehicleMask(currentDays)))
     }
 
     Surface(
@@ -224,7 +242,7 @@ internal fun ScheduledAcPageContent(
                         checked = draft.enabled,
                         onCheckedChange = { isChecked ->
                             HapticFeedbackHelper.performMechanicalClick(view, context)
-                            val next = draft.copy(enabled = isChecked)
+                            val next = sanitizeRearSeats(draft.copy(enabled = isChecked))
                             draft = next
                             if (isChecked) {
                                 onConfirm(next.copy(days = ChargePlanCyclesHelper.toVehicleMask(draftDays)))
@@ -575,11 +593,12 @@ internal fun ScheduledAcPageContent(
             }
 
             // ====== 3. 【全车座椅舒适（与空调页同构无嵌套双列）】 ======
+            val showRearRow = showLeftRearHeating || showLeftRearVent || showRightRearHeating || showRightRearVent
             val selectedComfortCount = listOf(
                 draft.driverHeating, draft.driverVent,
                 draft.passengerHeating, draft.passengerVent,
-                draft.leftRearHeating, draft.leftRearVent,
-                draft.rightRearHeating, draft.rightRearVent,
+                showLeftRearHeating && draft.leftRearHeating, showLeftRearVent && draft.leftRearVent,
+                showRightRearHeating && draft.rightRearHeating, showRightRearVent && draft.rightRearVent,
                 draft.steeringWheelHeating
             ).count { it }
 
@@ -719,133 +738,147 @@ internal fun ScheduledAcPageContent(
                     }
                 }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(0.6.dp)
-                        .background(hairlineColor)
-                )
+                // 第二排：左后与右后（与空调页保持一致，仅在车辆存在有效二排信号且未被排除/标记不支持时展示）
+                if (showRearRow) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(0.6.dp)
+                            .background(hairlineColor)
+                    )
 
-                // 第二排：左后与右后
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Text(
-                                text = "二排左座",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = "主驾后",
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            ScheduledComfortPill(
-                                label = "加热",
-                                iconRes = R.drawable.ic_phosphor_sun,
-                                selected = draft.leftRearHeating,
-                                activeColor = MaterialTheme.statusWarn,
-                                onClick = {
-                                    val next = !draft.leftRearHeating
-                                    syncIfEnabled(
-                                        draft.copy(
-                                            leftRearHeating = next,
-                                            leftRearVent = if (next) false else draft.leftRearVent
-                                        )
+                        if (showLeftRearHeating || showLeftRearVent) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = "二排左座",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                },
-                                modifier = Modifier.weight(1f)
-                            )
-                            ScheduledComfortPill(
-                                label = "通风",
-                                iconRes = R.drawable.ic_phosphor_snowflake,
-                                selected = draft.leftRearVent,
-                                activeColor = MaterialTheme.statusGood,
-                                onClick = {
-                                    val next = !draft.leftRearVent
-                                    syncIfEnabled(
-                                        draft.copy(
-                                            leftRearVent = next,
-                                            leftRearHeating = if (next) false else draft.leftRearHeating
-                                        )
+                                    Text(
+                                        text = "主驾后",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
                                     )
-                                },
-                                modifier = Modifier.weight(1f)
-                            )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (showLeftRearHeating) {
+                                        ScheduledComfortPill(
+                                            label = "加热",
+                                            iconRes = R.drawable.ic_phosphor_sun,
+                                            selected = draft.leftRearHeating,
+                                            activeColor = MaterialTheme.statusWarn,
+                                            onClick = {
+                                                val next = !draft.leftRearHeating
+                                                syncIfEnabled(
+                                                    draft.copy(
+                                                        leftRearHeating = next,
+                                                        leftRearVent = if (next) false else draft.leftRearVent
+                                                    )
+                                                )
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    if (showLeftRearVent) {
+                                        ScheduledComfortPill(
+                                            label = "通风",
+                                            iconRes = R.drawable.ic_phosphor_snowflake,
+                                            selected = draft.leftRearVent,
+                                            activeColor = MaterialTheme.statusGood,
+                                            onClick = {
+                                                val next = !draft.leftRearVent
+                                                syncIfEnabled(
+                                                    draft.copy(
+                                                        leftRearVent = next,
+                                                        leftRearHeating = if (next) false else draft.leftRearHeating
+                                                    )
+                                                )
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
                         }
-                    }
 
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Text(
-                                text = "二排右座",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = "副驾后",
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            ScheduledComfortPill(
-                                label = "加热",
-                                iconRes = R.drawable.ic_phosphor_sun,
-                                selected = draft.rightRearHeating,
-                                activeColor = MaterialTheme.statusWarn,
-                                onClick = {
-                                    val next = !draft.rightRearHeating
-                                    syncIfEnabled(
-                                        draft.copy(
-                                            rightRearHeating = next,
-                                            rightRearVent = if (next) false else draft.rightRearVent
-                                        )
+                        if (showRightRearHeating || showRightRearVent) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = "二排右座",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                },
-                                modifier = Modifier.weight(1f)
-                            )
-                            ScheduledComfortPill(
-                                label = "通风",
-                                iconRes = R.drawable.ic_phosphor_snowflake,
-                                selected = draft.rightRearVent,
-                                activeColor = MaterialTheme.statusGood,
-                                onClick = {
-                                    val next = !draft.rightRearVent
-                                    syncIfEnabled(
-                                        draft.copy(
-                                            rightRearVent = next,
-                                            rightRearHeating = if (next) false else draft.rightRearHeating
-                                        )
+                                    Text(
+                                        text = "副驾后",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
                                     )
-                                },
-                                modifier = Modifier.weight(1f)
-                            )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (showRightRearHeating) {
+                                        ScheduledComfortPill(
+                                            label = "加热",
+                                            iconRes = R.drawable.ic_phosphor_sun,
+                                            selected = draft.rightRearHeating,
+                                            activeColor = MaterialTheme.statusWarn,
+                                            onClick = {
+                                                val next = !draft.rightRearHeating
+                                                syncIfEnabled(
+                                                    draft.copy(
+                                                        rightRearHeating = next,
+                                                        rightRearVent = if (next) false else draft.rightRearVent
+                                                    )
+                                                )
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    if (showRightRearVent) {
+                                        ScheduledComfortPill(
+                                            label = "通风",
+                                            iconRes = R.drawable.ic_phosphor_snowflake,
+                                            selected = draft.rightRearVent,
+                                            activeColor = MaterialTheme.statusGood,
+                                            onClick = {
+                                                val next = !draft.rightRearVent
+                                                syncIfEnabled(
+                                                    draft.copy(
+                                                        rightRearVent = next,
+                                                        rightRearHeating = if (next) false else draft.rightRearHeating
+                                                    )
+                                                )
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

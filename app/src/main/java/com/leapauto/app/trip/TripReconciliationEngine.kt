@@ -7,6 +7,25 @@ import kotlin.math.roundToInt
 
 object TripReconciliationEngine {
     const val MIN_TRIP_DISTANCE_KM = 0.5
+    private const val RECENT_PARKED_DEPARTURE_WINDOW_MS = 10 * 60 * 1000L
+
+    /**
+     * 判断「里程与时间跨度」是否明显混入了未捕获的长时间驻车：
+     * - 跨越 ≥ 30 分钟且折算均速 < 6 km/h（慢于步行，如 9km 耗时 2小时43分均速 3km/h）
+     * - 跨越 ≥ 45 分钟且折算均速 < 10 km/h（典型中途驻车 1~3 小时未捕获起步）
+     * - 跨越 ≥ 2 小时且折算均速 < 15 km/h（长时/隔夜停放未捕获起步）
+     */
+    internal fun isImplausibleParkingSpan(distanceKm: Double, durationMs: Long): Boolean {
+        if (durationMs <= 0L || distanceKm <= 0.0) return false
+        val durationMinutes = durationMs / 60_000.0
+        val avgSpeedKmh = distanceKm / (durationMs / 3_600_000.0)
+        return when {
+            durationMinutes >= 30.0 && avgSpeedKmh < 6.0 -> true
+            durationMinutes >= 45.0 && avgSpeedKmh < 10.0 -> true
+            durationMinutes >= 120.0 && avgSpeedKmh < 15.0 -> true
+            else -> false
+        }
+    }
 
     /** 解析零跑全系车型的动力电池标称度数 (kWh) */
     fun resolveBatteryCapacityKwh(carType: String, carTypeCode: String = ""): Double {
@@ -87,23 +106,26 @@ object TripReconciliationEngine {
                 maxOf(0.01, (totalCost * 100.0).roundToInt() / 100.0)
             } else 0.0
 
-            // [提升点 1：消除 50km 悬崖断层，基于物理时速异常率自适应判定隔夜停放]
-            val rawDuration = (current.timestampEpochMs - previous.timestampEpochMs).coerceAtLeast(0L)
-            val rawHours = rawDuration / 3600000.0
-            val startTime = when {
-                unlockDepartureEpochMs != null && unlockDepartureEpochMs > previous.timestampEpochMs && unlockDepartureEpochMs < current.timestampEpochMs ->
-                    unlockDepartureEpochMs
-                rawDuration > 3 * 3600 * 1000L && rawHours > 0 && (roundedDistance / rawHours) < 15.0 -> {
-                    val estimatedSpeedKmh = when {
-                        roundedDistance < 20.0 -> 30.0
-                        roundedDistance < 60.0 -> 45.0
-                        else -> 65.0
-                    }
-                    val estimatedDriveMs = ((roundedDistance / estimatedSpeedKmh) * 3600 * 1000L).toLong()
-                        .coerceIn(3 * 60 * 1000L, 5 * 3600 * 1000L)
-                    maxOf(previous.timestampEpochMs, current.timestampEpochMs - estimatedDriveMs)
+            // 真实出发时刻优先级：
+            // 1. 行车切态阶段已锚定的真实出发时刻（含解锁或刚挂入 D/R 挡起步时刻）
+            // 2. 本次行程前的有效解锁打点（晚于最后确认驻车时刻且早于到达时刻）
+            // 3. 若未捕获到上述信号，校验距最后确认驻车时刻的跨度是否合理；
+            //    若明显混入了长时间停放（isImplausibleParkingSpan），诚实标记 startTimeReliable = false，
+            //    不把上一趟停车时间冒充为出发时间，也不伪造估算出发时刻。
+            val validObservedDeparture = previous.departureEpochMs
+                ?.takeIf { it >= previous.timestampEpochMs && it < current.timestampEpochMs }
+            val validUnlockDeparture = unlockDepartureEpochMs
+                ?.takeIf {
+                    it > previous.timestampEpochMs &&
+                        it < current.timestampEpochMs &&
+                        !isImplausibleParkingSpan(roundedDistance, current.timestampEpochMs - it)
                 }
-                else -> previous.timestampEpochMs
+            val rawDuration = (current.timestampEpochMs - previous.timestampEpochMs).coerceAtLeast(0L)
+            val (startTime, startReliable) = when {
+                validObservedDeparture != null -> validObservedDeparture to true
+                validUnlockDeparture != null -> validUnlockDeparture to true
+                isImplausibleParkingSpan(roundedDistance, rawDuration) -> current.timestampEpochMs to false
+                else -> previous.timestampEpochMs to true
             }
 
             val record = TripRecord(
@@ -123,26 +145,55 @@ object TripReconciliationEngine {
                 startLocation = previous.locationName,
                 endLocation = current.locationName,
                 type = TripType.DRIVING,
-                chargedDuringTrip = charged
+                chargedDuringTrip = charged,
+                startTimeReliable = startReliable
             )
 
             // 结算完成，将当前驻车状态转为新的锚点
-            return Pair(record, current)
+            return Pair(record, current.copy(departureEpochMs = null))
         }
 
         // 行驶中或未达到结算阈值，保留原锚点里程与起点信息
         val updatedCheckpoint = if (current.isDriving || isDrivingGear) {
-            previous.copy(isDriving = true, gear = current.gear)
-        } else {
-            // 静止但未位移（如夜间静置、开哨兵、插枪充电、加油站加油）：
-            // 动态校准基准电量与油量，确保出发前的驻车损耗或补能不污染行车电耗
+            val capturedDeparture = when {
+                previous.departureEpochMs != null -> previous.departureEpochMs
+                !previous.isDriving -> {
+                    val elapsedMs = (current.timestampEpochMs - previous.timestampEpochMs).coerceAtLeast(0L)
+                    when {
+                        unlockDepartureEpochMs != null &&
+                            unlockDepartureEpochMs > previous.timestampEpochMs &&
+                            unlockDepartureEpochMs <= current.timestampEpochMs -> unlockDepartureEpochMs
+                        // 刚挂 D/R 挡起步（位移不足 0.3km），当前时刻即为真实出发时刻
+                        distance < 0.3 -> maxOf(previous.timestampEpochMs, current.timestampEpochMs)
+                        // 距上次确认驻车不足 10 分钟，起点锚点时间仍接近真实出发时刻
+                        elapsedMs <= RECENT_PARKED_DEPARTURE_WINDOW_MS -> previous.timestampEpochMs
+                        // 已行驶一段距离且距上次确认驻车较久，保持为空交由结算阶段诚实判断
+                        else -> null
+                    }
+                }
+                else -> null
+            }
             previous.copy(
-                timestampEpochMs = if (distance < 0.1) previous.timestampEpochMs else current.timestampEpochMs,
-                soc = if (distance < 0.1) current.soc else previous.soc,
-                fuelSoc = if (distance < 0.1) current.fuelSoc else previous.fuelSoc,
+                isDriving = true,
+                gear = current.gear,
+                departureEpochMs = capturedDeparture
+            )
+        } else {
+            // 静止但未位移（如原地驻车、夜间静置、开哨兵、插枪充电、加油站加油）：
+            // 动态推进最后确认驻车时刻并校准基准电量/油量，确保驻车期间不会把上一趟停车时间锁死为下一趟出发时间
+            val stationarySameSpot = distance < 0.1
+            previous.copy(
+                timestampEpochMs = if (stationarySameSpot) {
+                    maxOf(previous.timestampEpochMs, current.timestampEpochMs)
+                } else {
+                    previous.timestampEpochMs
+                },
+                soc = if (stationarySameSpot) current.soc else previous.soc,
+                fuelSoc = if (stationarySameSpot) current.fuelSoc else previous.fuelSoc,
                 isDriving = false,
                 gear = current.gear,
-                locationName = current.locationName ?: previous.locationName
+                locationName = current.locationName ?: previous.locationName,
+                departureEpochMs = if (stationarySameSpot) null else previous.departureEpochMs
             )
         }
         return Pair(null, updatedCheckpoint)

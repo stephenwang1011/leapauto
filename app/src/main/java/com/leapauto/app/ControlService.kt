@@ -304,6 +304,8 @@ class ControlService : Service() {
     ): TrunkState {
         val config = store.loadVehicleConfig(session.selectedVin, session.selectedCarType)
         val displayStatus = status
+        WidgetStatusMapper.normalizeScheduledStartTime(displayStatus.optString("chargeScheduleStart"))
+            ?.let { store.saveScheduledChargeStartTime(session.selectedVin, it) }
         val resolvedPowerType = VehiclePowerTypeResolver.fromStatus(
             displayStatus, config.powerType, session.selectedCarType
         )
@@ -428,7 +430,7 @@ class ControlService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("零跑遥控")
+            .setContentTitle("离谱汽车")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_myplaces)
             .setContentIntent(pendingIntent)

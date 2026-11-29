@@ -24,7 +24,7 @@ object ChargeNotificationManager {
                 ChargeNotificationPolicy.shouldNotifyCompleted(previousState, completed) ->
                     notify(context, COMPLETED_ID, "充电已完成", "动力电池充电已完成，请确认后再断开充电。")
                 ChargeNotificationPolicy.shouldNotifyFault(previousState, state) ->
-                    notify(context, PROBLEM_ID, "充电发生故障", "请打开零跑智控查看车辆充电状态。")
+                    notify(context, PROBLEM_ID, "充电发生故障", "请打开离谱汽车查看车辆充电状态。")
                 ChargeNotificationPolicy.shouldNotifyInterrupted(previousState, state) ->
                     notify(context, PROBLEM_ID, "充电已中断", "车辆当前${ChargeStatus.label(state)}，请确认充电连接。")
             }

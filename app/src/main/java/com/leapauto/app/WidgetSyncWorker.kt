@@ -18,6 +18,7 @@ class WidgetSyncWorker(appContext: Context, workerParams: WorkerParameters) :
     override fun doWork(): Result {
         val context = applicationContext
         val requestWasDriving = inputData.getBoolean(KEY_DRIVING_SYNC, false)
+        val postParkAttempt = inputData.getInt(KEY_POST_PARK_LOCK_ATTEMPT, 0)
         val manager = AppWidgetManager.getInstance(context)
         val controlWidgetIds = manager.getAppWidgetIds(ComponentName(context, ControlWidget::class.java))
         val compactWidgetIds = manager.getAppWidgetIds(ComponentName(context, CompactControlWidget::class.java))
@@ -35,7 +36,22 @@ class WidgetSyncWorker(appContext: Context, workerParams: WorkerParameters) :
                 updateWidgets(store, manager, controlWidgetIds, compactWidgetIds, fullViews, partial = false)
             } else {
                 val config = store.loadVehicleConfig(current.selectedVin)
-                val status = LeapmotorApi(current).getVehicleState()
+                val api = LeapmotorApi(current)
+                val status = api.getVehicleState()
+                val telemetryScheduleStart = WidgetStatusMapper.normalizeScheduledStartTime(
+                    status.optString("chargeScheduleStart")
+                )
+                if (telemetryScheduleStart != null) {
+                    store.saveScheduledChargeStartTime(current.selectedVin, telemetryScheduleStart)
+                } else if (ChargeStatus.state(status) == 4) {
+                    val cloudScheduleStart = WidgetStatusMapper.normalizeScheduledStartTime(
+                        runCatching { api.getVehicleChargePlan()?.beginTime }.getOrNull()
+                    )
+                    if (cloudScheduleStart != null) {
+                        store.saveScheduledChargeStartTime(current.selectedVin, cloudScheduleStart)
+                        status.put("chargeScheduleStart", cloudScheduleStart)
+                    }
+                }
                 ChargeNotificationManager.process(context, store, current.selectedVin, status)
                 // [FEATURE: TRIP_LOG] Start
                 try {
@@ -50,7 +66,7 @@ class WidgetSyncWorker(appContext: Context, workerParams: WorkerParameters) :
                     val gear = status.optString("gearStatus").takeIf { it.isNotBlank() }
                         ?: status.optString("1010").takeIf { it.isNotBlank() }
                     val fuelSocPercent = VehicleStatusMapper.fuelSocPercent(status)?.toDouble()
-                    TripReconciliationEngine.processTelemetry(
+                    val settledRecord = TripReconciliationEngine.processTelemetry(
                         context = context,
                         vin = current.selectedVin,
                         mileageKm = mileageKm,
@@ -61,6 +77,18 @@ class WidgetSyncWorker(appContext: Context, workerParams: WorkerParameters) :
                         carType = current.selectedCarType,
                         fuelSocPercent = fuelSocPercent
                     )
+                    // 仅当后台本次确实新结算了行程且终点为空时，即时解析一次当前驻车地名并回填（不落盘原始经纬度，平时刷新零额外高德开销）
+                    if (settledRecord != null && settledRecord.endLocation.isNullOrBlank()) {
+                        val resolvedName = resolveBackgroundLocationName(
+                            context = context,
+                            status = status,
+                            carType = current.selectedCarType
+                        )
+                        if (!resolvedName.isNullOrBlank()) {
+                            com.leapauto.app.trip.TripRecordStore(context)
+                                .updateLatestLocation(current.selectedVin, resolvedName)
+                        }
+                    }
                 } catch (_: Exception) {}
                 // [FEATURE: TRIP_LOG] End
 
@@ -74,6 +102,9 @@ class WidgetSyncWorker(appContext: Context, workerParams: WorkerParameters) :
                 val updated = formatUpdatedTime()
                 val cabinTemp = VehicleStatusMapper.cabinTemperature(status)
                 partialViews.setTextViewText(R.id.txtWUpdated, ControlWidget.formatUpdatedWithCabinTemp(updated, cabinTemp))
+                val previousDriving = store.loadWidgetSnapshot(current.selectedVin)?.driving == true
+                val currentDriving = WidgetStatusMapper.isDriving(status)
+                var effectiveLocked: Boolean? = null
                 store.saveWidgetSnapshot(
                     vin = current.selectedVin,
                     carType = current.selectedCarType,
@@ -88,7 +119,8 @@ class WidgetSyncWorker(appContext: Context, workerParams: WorkerParameters) :
                     electricTotalRange = VehicleStatusMapper.electricTotalRange(status),
                     fuelTotalRange = VehicleStatusMapper.fuelTotalRange(status),
                     statusLabel = WidgetStatusMapper.label(status, session.selectedCarType).orEmpty(),
-                    locked = store.resolveEffectiveLock(current.selectedVin, WidgetStatusMapper.locked(status)),
+                    locked = store.resolveEffectiveLock(current.selectedVin, WidgetStatusMapper.locked(status))
+                        .also { effectiveLocked = it },
                     acEnabled = WidgetAcMapper.state(status),
                     acTone = ClimateTemperatureToneResolver.tone(
                         acEnabled = WidgetAcMapper.state(status),
@@ -100,7 +132,7 @@ class WidgetSyncWorker(appContext: Context, workerParams: WorkerParameters) :
                     chargeState = ChargeStatus.state(status),
                     chargeSoc = ChargeStatus.socPercent(status.opt("soc")),
                     chargeRemainTime = ChargeStatus.remainingTime(status.opt("chargeRemainTime")),
-                    driving = WidgetStatusMapper.isDriving(status),
+                    driving = currentDriving,
                     capturedAt = System.currentTimeMillis(),
                     lastSuccessAt = System.currentTimeMillis(),
                     sessionGeneration = current.generation,
@@ -111,10 +143,27 @@ class WidgetSyncWorker(appContext: Context, workerParams: WorkerParameters) :
                 )
                 ControlWidget.updateSyncCadence(
                     context = context,
-                    driving = WidgetStatusMapper.isDriving(status),
+                    driving = currentDriving,
                     rescheduleAfterCurrentSync = true
                 )
+                val nextLockCheckDelay = WidgetSyncCadencePolicy.nextPostParkLockCheckDelaySeconds(
+                    requestWasDriving = requestWasDriving || previousDriving,
+                    previousAttempt = postParkAttempt,
+                    currentDriving = currentDriving,
+                    currentLocked = effectiveLocked
+                )
+                if (nextLockCheckDelay != null) {
+                    ControlWidget.enqueuePostParkLockCheck(
+                        context = context,
+                        delaySeconds = nextLockCheckDelay,
+                        attempt = postParkAttempt + 1,
+                        rescheduleAfterCurrentSync = postParkAttempt > 0
+                    )
+                } else if (postParkAttempt == 0 && (currentDriving || effectiveLocked == true)) {
+                    ControlWidget.cancelPostParkLockCheck(context)
+                }
                 updateWidgets(store, manager, controlWidgetIds, compactWidgetIds, partialViews, partial = true)
+                com.leapauto.app.tiles.TilePromptHelper.requestTilesUpdate(context)
             }
             Result.success()
         } catch (error: Exception) {
@@ -188,8 +237,54 @@ class WidgetSyncWorker(appContext: Context, workerParams: WorkerParameters) :
     private fun formatUpdatedTime(): String =
         SimpleDateFormat("'今天' HH:mm'更新'", Locale.CHINA).format(Date())
 
+    private fun resolveBackgroundLocationName(
+        context: Context,
+        status: org.json.JSONObject,
+        carType: String
+    ): String? {
+        val nowMs = System.currentTimeMillis()
+        val legacyT03 = carType.contains("T03", ignoreCase = true)
+        val tsMs = VehicleLocationTimestamp.resolveEpochMs(
+            status.opt(if (legacyT03) "collectTime" else VehicleLocationDomain.LOCATION_TIMESTAMP_SIGNAL),
+            nowMs
+        )
+        val validation = if (legacyT03) {
+            VehicleLocationDomain.validate(
+                values = mapOf(
+                    VehicleLocationDomain.PRIMARY_LONGITUDE_KEY to status.opt("longitude")
+                        .takeUnless { it == org.json.JSONObject.NULL },
+                    VehicleLocationDomain.PRIMARY_LATITUDE_KEY to status.opt("latitude")
+                        .takeUnless { it == org.json.JSONObject.NULL }
+                ),
+                previous = null,
+                queriedAtEpochMs = tsMs
+            )
+        } else {
+            VehicleLocationDomain.validateVerifiedSignalMap(
+                values = mapOf(
+                    VehicleLocationDomain.VERIFIED_LONGITUDE_SIGNAL to
+                        status.opt(VehicleLocationDomain.VERIFIED_LONGITUDE_SIGNAL)
+                            .takeUnless { it == org.json.JSONObject.NULL },
+                    VehicleLocationDomain.VERIFIED_LATITUDE_SIGNAL to
+                        status.opt(VehicleLocationDomain.VERIFIED_LATITUDE_SIGNAL)
+                            .takeUnless { it == org.json.JSONObject.NULL }
+                ),
+                previous = null,
+                queriedAtEpochMs = tsMs
+            )
+        }
+        val valid = validation as? VehicleLocationValidation.Valid ?: return null
+        val address = VehicleLocationGeocoder.reverseGeocode(
+            latitude = valid.location.latitude,
+            longitude = valid.location.longitude,
+            context = context
+        ) ?: return null
+        return address.shortAddress.ifBlank { address.fullAddress }.takeIf { it.isNotBlank() }
+    }
+
     companion object {
         internal const val KEY_DRIVING_SYNC = "widget_driving_sync"
+        internal const val KEY_POST_PARK_LOCK_ATTEMPT = "widget_post_park_lock_attempt"
         private const val SUPPRESS_ECHO_WINDOW_MILLIS = 10_000L
     }
 }

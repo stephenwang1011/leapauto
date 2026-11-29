@@ -33,7 +33,9 @@ class BleKeyRuntime private constructor(context: Context) {
     val connection = connectionValue.asStateFlow()
     val managedKey = keyValue.asStateFlow()
     val backgroundRunning = runningValue.asStateFlow()
-    val controller = BluetoothKeyController(appContext, scope, ::onConnection)
+    val controller = BluetoothKeyController(appContext, scope, ::onConnection).apply {
+        onVehicleLockEvent = ::onPassiveVehicleLockEvent
+    }
     private var identity: BleSessionIdentity? = null
     private var currentCarType: String? = null
     private var candidate: Pair<BleNearbyDevice, BleKeyCertificate>? = null
@@ -48,6 +50,21 @@ class BleKeyRuntime private constructor(context: Context) {
     private var blockedGeneration: Long? = null
     private var inCarMediaActive = false
     private var disableFeatureRunnable: Runnable? = null
+    private var wasReadyBeforeDisconnect = false
+
+    private fun onPassiveVehicleLockEvent(action: BleLockAction) {
+        val current = identity ?: return
+        if (!validSession() || current.vin.isBlank()) return
+        val locked = action == BleLockAction.LOCK
+        sessions.updateWidgetLockState(current.vin, locked = locked)
+        if (!locked) {
+            com.leapauto.app.trip.TripRecordStore(appContext).markUnlockDeparture(current.vin)
+        }
+        com.leapauto.app.ControlWidget.refreshData(appContext)
+        com.leapauto.app.tiles.TilePromptHelper.requestTilesUpdate(appContext)
+        // 延时 5 秒静默同步完整车况，把锁车后自动升窗等状态一并更新到小组件
+        com.leapauto.app.ControlWidget.enqueueCommandSync(appContext, delaySeconds = 5L)
+    }
 
     private fun cancelDisableFeature() {
         disableFeatureRunnable?.let(handler::removeCallbacks)
@@ -259,6 +276,7 @@ class BleKeyRuntime private constructor(context: Context) {
     }
 
     fun endSession() {
+        wasReadyBeforeDisconnect = false
         stopBackground()
         val suspended = keys.suspendAll()
         val credentialsCleared = reconnectCredentials.clearAll()
@@ -457,6 +475,7 @@ class BleKeyRuntime private constructor(context: Context) {
     private fun onConnection(state: BleConnectionState) {
         connectionValue.value = state
         if (state.phase == BleConnectionPhase.READY) {
+            wasReadyBeforeDisconnect = true
             cancelRetry()
             retryAttempt = 0
             consecutiveMissCount = 0
@@ -466,8 +485,17 @@ class BleKeyRuntime private constructor(context: Context) {
                 synchronizeConfiguration()
             }
         } else if (state.phase == BleConnectionPhase.IDLE || state.phase == BleConnectionPhase.FAILED) {
+            val droppedFromReady = wasReadyBeforeDisconnect
+            wasReadyBeforeDisconnect = false
             if (state.phase == BleConnectionPhase.FAILED) candidate = null
             syncing = false
+            if (droppedFromReady && !stopping && validSession()) {
+                val vin = identity?.vin.orEmpty()
+                if (vin.isNotBlank() && sessions.loadWidgetSnapshot(vin)?.locked == false) {
+                    // 离车走远触发远离自动锁车后若蓝牙刚好断开、漏收最后一帧事件，8 秒后自动补刷一次车况
+                    com.leapauto.app.ControlWidget.enqueueCommandSync(appContext, delaySeconds = 8L)
+                }
+            }
             if (runningValue.value && !stopping && !controller.isMaintainingAutoConnect) scheduleReconnect()
         }
     }

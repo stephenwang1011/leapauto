@@ -1,6 +1,6 @@
 <resources>
-    <string name="app_name">零跑智控</string>
-    <string name="widget_compact_name">零跑智控 2×2</string>
+    <string name="app_name">离谱汽车</string>
+    <string name="widget_compact_name">离谱汽车 2×2</string>
     <string name="widget_compact_description">紧凑显示车辆续航、门锁和空调控制</string>
     <string name="widget_default_title">零跑</string>
     <string name="widget_lock_label">门锁</string>

@@ -263,6 +263,14 @@ class SessionStore(context: Context) {
         return prefs.getString("scheduled_charge_start_time_$vin", "23:00") ?: "23:00"
     }
 
+    /** 仅返回已从车端同步或用户明确保存过的预约开始时间；从未配置过则返回 null，避免小组件展示假默认时间。 */
+    fun loadStoredScheduledChargeStartTime(vin: String): String? {
+        if (vin.isBlank()) return null
+        return prefs.getString("scheduled_charge_start_time_$vin", null)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+    }
+
     fun saveScheduledChargeStartTime(vin: String, time: String) {
         if (vin.isBlank()) return
         prefs.edit().putString("scheduled_charge_start_time_$vin", time).apply()
@@ -560,6 +568,35 @@ class SessionStore(context: Context) {
         if (vin.isBlank()) return
         appPrefs.edit()
             .putBoolean("scheduled_ac_supported_$vin", capability == ScheduledAcCapability.SUPPORTED)
+            .apply()
+    }
+
+    /** 按 VIN 记录车端明确返回不支持二排座椅加热/通风的学习结论，避免无硬件车型固件报 0 时持续误显。 */
+    fun isRearSeatHeatingUnsupported(vin: String): Boolean {
+        if (vin.isBlank()) return false
+        return appPrefs.getBoolean("rear_seat_heating_unsupported_$vin", false)
+    }
+
+    fun saveRearSeatHeatingUnsupported(vin: String, unsupported: Boolean) {
+        if (vin.isBlank()) return
+        appPrefs.edit().putBoolean("rear_seat_heating_unsupported_$vin", unsupported).apply()
+    }
+
+    fun isRearSeatVentilationUnsupported(vin: String): Boolean {
+        if (vin.isBlank()) return false
+        return appPrefs.getBoolean("rear_seat_vent_unsupported_$vin", false)
+    }
+
+    fun saveRearSeatVentilationUnsupported(vin: String, unsupported: Boolean) {
+        if (vin.isBlank()) return
+        appPrefs.edit().putBoolean("rear_seat_vent_unsupported_$vin", unsupported).apply()
+    }
+
+    fun clearRearSeatUnsupportedFlags(vin: String) {
+        if (vin.isBlank()) return
+        appPrefs.edit()
+            .remove("rear_seat_heating_unsupported_$vin")
+            .remove("rear_seat_vent_unsupported_$vin")
             .apply()
     }
 
@@ -969,6 +1006,7 @@ class SessionStore(context: Context) {
             statusLabel = snapshot.statusLabel,
             locked = snapshot.locked,
             acEnabled = acEnabled,
+            acTone = snapshot.acTone,
             chargingPower = snapshot.chargingPower,
             chargeState = snapshot.chargeState,
             chargeRemainTime = snapshot.chargeRemainTime,
@@ -979,7 +1017,8 @@ class SessionStore(context: Context) {
             driving = snapshot.driving,
             trunkState = snapshot.trunkState,
             sentryEnabled = snapshot.sentryEnabled,
-            windowOpen = snapshot.windowOpen
+            windowOpen = snapshot.windowOpen,
+            cabinTemperature = snapshot.cabinTemperature
         )
         return true
     }
@@ -1041,6 +1080,7 @@ class SessionStore(context: Context) {
             statusLabel = snapshot.statusLabel,
             locked = locked,
             acEnabled = snapshot.acEnabled,
+            acTone = snapshot.acTone,
             chargingPower = snapshot.chargingPower,
             chargeState = snapshot.chargeState,
             chargeRemainTime = snapshot.chargeRemainTime,
@@ -1051,7 +1091,8 @@ class SessionStore(context: Context) {
             driving = snapshot.driving,
             trunkState = snapshot.trunkState,
             sentryEnabled = snapshot.sentryEnabled,
-            windowOpen = snapshot.windowOpen
+            windowOpen = snapshot.windowOpen,
+            cabinTemperature = snapshot.cabinTemperature
         )
         return true
     }

@@ -41,7 +41,15 @@ class ScheduledAcLinkageReceiver : BroadcastReceiver() {
                     Log.w(TAG, "会话无效或未登录，略过定时空调联动")
                     return@Thread
                 }
-                val plan = loadPlan(store, vin)
+                val matchedCarType = store.loadVehicles()
+                    .firstOrNull { it.vin == vin }?.carType
+                    ?: session.selectedCarType
+                var plan = RearSeatComfortPolicy.sanitizeScheduledPlan(
+                    plan = loadPlan(store, vin),
+                    carType = matchedCarType,
+                    heatingUnsupported = store.isRearSeatHeatingUnsupported(vin),
+                    ventilationUnsupported = store.isRearSeatVentilationUnsupported(vin)
+                )
                 if (!plan.enabled) {
                     Log.i(TAG, "定时空调已关闭，取消联动调度")
                     ScheduledAcScheduler.cancel(appContext, vin)
@@ -125,7 +133,9 @@ class ScheduledAcLinkageReceiver : BroadcastReceiver() {
                 }
 
                 // 5. 到点联动二排左座舒适
-                if (plan.leftRearHeating) {
+                var rearHeatBlocked = store.isRearSeatHeatingUnsupported(vin)
+                var rearVentBlocked = store.isRearSeatVentilationUnsupported(vin)
+                if (plan.leftRearHeating && !rearHeatBlocked) {
                     try {
                         Thread.sleep(1200)
                         api.sendControl(Commands.build("leftRearSeatHeating_2"), savedPin)
@@ -133,8 +143,15 @@ class ScheduledAcLinkageReceiver : BroadcastReceiver() {
                         Log.i(TAG, "定时到点：已成功下发二排左座椅加热")
                     } catch (e: Exception) {
                         Log.w(TAG, "定时到点：联动二排左加热失败: ${e.message}")
+                        if (RearSeatComfortPolicy.isUnsupportedControlError(e.message)) {
+                            rearHeatBlocked = true
+                            store.saveRearSeatHeatingUnsupported(vin, true)
+                            store.saveScheduledAcLeftRearHeating(vin, false)
+                            store.saveScheduledAcRightRearHeating(vin, false)
+                            plan = plan.copy(leftRearHeating = false, rightRearHeating = false)
+                        }
                     }
-                } else if (plan.leftRearVent) {
+                } else if (plan.leftRearVent && !rearVentBlocked) {
                     try {
                         Thread.sleep(1200)
                         api.sendControl(Commands.build("leftRearSeatVentilation_2"), savedPin)
@@ -142,11 +159,18 @@ class ScheduledAcLinkageReceiver : BroadcastReceiver() {
                         Log.i(TAG, "定时到点：已成功下发二排左座椅通风")
                     } catch (e: Exception) {
                         Log.w(TAG, "定时到点：联动二排左通风失败: ${e.message}")
+                        if (RearSeatComfortPolicy.isUnsupportedControlError(e.message)) {
+                            rearVentBlocked = true
+                            store.saveRearSeatVentilationUnsupported(vin, true)
+                            store.saveScheduledAcLeftRearVent(vin, false)
+                            store.saveScheduledAcRightRearVent(vin, false)
+                            plan = plan.copy(leftRearVent = false, rightRearVent = false)
+                        }
                     }
                 }
 
                 // 6. 到点联动二排右座舒适
-                if (plan.rightRearHeating) {
+                if (plan.rightRearHeating && !rearHeatBlocked) {
                     try {
                         Thread.sleep(1200)
                         api.sendControl(Commands.build("rightRearSeatHeating_2"), savedPin)
@@ -154,8 +178,14 @@ class ScheduledAcLinkageReceiver : BroadcastReceiver() {
                         Log.i(TAG, "定时到点：已成功下发二排右座椅加热")
                     } catch (e: Exception) {
                         Log.w(TAG, "定时到点：联动二排右加热失败: ${e.message}")
+                        if (RearSeatComfortPolicy.isUnsupportedControlError(e.message)) {
+                            store.saveRearSeatHeatingUnsupported(vin, true)
+                            store.saveScheduledAcLeftRearHeating(vin, false)
+                            store.saveScheduledAcRightRearHeating(vin, false)
+                            plan = plan.copy(leftRearHeating = false, rightRearHeating = false)
+                        }
                     }
-                } else if (plan.rightRearVent) {
+                } else if (plan.rightRearVent && !rearVentBlocked) {
                     try {
                         Thread.sleep(1200)
                         api.sendControl(Commands.build("rightRearSeatVentilation_2"), savedPin)
@@ -163,6 +193,12 @@ class ScheduledAcLinkageReceiver : BroadcastReceiver() {
                         Log.i(TAG, "定时到点：已成功下发二排右座椅通风")
                     } catch (e: Exception) {
                         Log.w(TAG, "定时到点：联动二排右通风失败: ${e.message}")
+                        if (RearSeatComfortPolicy.isUnsupportedControlError(e.message)) {
+                            store.saveRearSeatVentilationUnsupported(vin, true)
+                            store.saveScheduledAcLeftRearVent(vin, false)
+                            store.saveScheduledAcRightRearVent(vin, false)
+                            plan = plan.copy(leftRearVent = false, rightRearVent = false)
+                        }
                     }
                 }
 

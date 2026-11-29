@@ -20,18 +20,42 @@ object WidgetStatusMapper {
     fun label(values: Map<String, Any?>): String? = label { key -> values[key] }
 
     /**
+     * Normalizes a user/vehicle scheduled charging start time (e.g. `23:00`, `9:05`, `23:00:00`)
+     * into canonical `HH:mm` form. Returns `null` when missing or malformed.
+     */
+    internal fun normalizeScheduledStartTime(raw: String?): String? {
+        val trimmed = raw?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+            ?: return null
+        val parts = trimmed.split(":")
+        if (parts.size != 2 && parts.size != 3) return null
+        if (parts[0].length !in 1..2 || parts[1].length != 2) return null
+        if (parts.size == 3 && parts[2].length != 2) return null
+        val hour = parts[0].toIntOrNull()?.takeIf { it in 0..23 } ?: return null
+        val minute = parts[1].toIntOrNull()?.takeIf { it in 0..59 } ?: return null
+        if (parts.size == 3 && parts[2].toIntOrNull()?.let { it in 0..59 } != true) return null
+        return String.format(java.util.Locale.US, "%02d:%02d", hour, minute)
+    }
+
+    /**
      * Builds the widget presentation from raw telemetry. Charging and charging
      * completion intentionally take precedence over the parked-window warning:
      * the warning is restored as soon as the vehicle reports unplugged.
      */
-    fun presentation(status: JSONObject, carType: String? = null): WidgetStatusPresentation {
+    fun presentation(
+        status: JSONObject,
+        carType: String? = null,
+        scheduledChargeStart: String? = null
+    ): WidgetStatusPresentation {
         val fallback = label(status, carType)
+        val telemetryStart = normalizeScheduledStartTime(status.optString("chargeScheduleStart"))
         return presentation(
             chargeState = ChargeStatus.state(status),
             chargeRemainTime = ChargeStatus.remainingTime(status.opt("chargeRemainTime")),
             fallbackLabel = fallback,
             soc = ChargeStatus.socPercent(status.opt("soc")),
-            chargingPower = ChargeStatus.power(status)
+            chargingPower = ChargeStatus.power(status),
+            scheduledChargeStart = telemetryStart ?: scheduledChargeStart
         )
     }
 
@@ -41,7 +65,8 @@ object WidgetStatusMapper {
         chargeRemainTime: String?,
         fallbackLabel: String?,
         soc: Int? = null,
-        chargingPower: String? = null
+        chargingPower: String? = null,
+        scheduledChargeStart: String? = null
     ): WidgetStatusPresentation {
         if (fallbackLabel?.startsWith("行驶中") == true) return WidgetStatusPresentation(fallbackLabel)
         val presentation = ChargeStatus.presentation(chargeState, soc, chargeRemainTime)
@@ -57,8 +82,12 @@ object WidgetStatusMapper {
                     showChargingIcon = true
                 )
             }
+            ChargeStatus.PresentationState.SCHEDULED -> {
+                val validStart = normalizeScheduledStartTime(scheduledChargeStart)
+                WidgetStatusPresentation(if (validStart != null) "${validStart}开始充电" else presentation.label)
+            }
             ChargeStatus.PresentationState.FULL, ChargeStatus.PresentationState.STOPPED,
-            ChargeStatus.PresentationState.SCHEDULED, ChargeStatus.PresentationState.FAULT ->
+            ChargeStatus.PresentationState.FAULT ->
                 WidgetStatusPresentation(presentation.label)
             else -> WidgetStatusPresentation(fallbackLabel)
         }

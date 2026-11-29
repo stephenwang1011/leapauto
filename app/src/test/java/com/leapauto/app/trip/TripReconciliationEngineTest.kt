@@ -198,7 +198,7 @@ class TripReconciliationEngineTest {
     }
 
     @Test
-    fun `overnight parked vehicle without unlock falls back to estimated drive time instead of 12 hours`() {
+    fun `overnight parked vehicle without unlock marks start time unreliable instead of faking 12h span`() {
         val yesterdayPark = TripCheckpoint(
             vin = vin,
             timestampEpochMs = 1_000_000L,
@@ -228,12 +228,14 @@ class TripReconciliationEngineTest {
 
         assertNotNull(record)
         assertEquals(5.0, record!!.distanceKm, 0.01)
-        val durationMs = record.endTimeEpochMs - record.startTimeEpochMs
-        assertTrue("未记录解锁时，历时应被合理校准，不得跨越隔夜12小时", durationMs < 60 * 60 * 1000L)
+        assertFalse("未捕获出发时刻且跨隔夜停放，应标记 startTimeReliable=false", record.startTimeReliable)
+        assertTrue("卡片应降级为仅展示到达时间", record.shouldDegradeToArrivalOnly())
+        assertEquals(arrivalNextMorning.timestampEpochMs, record.startTimeEpochMs)
+        assertEquals(arrivalNextMorning.timestampEpochMs, record.endTimeEpochMs)
     }
 
     @Test
-    fun `overnight commute of 60km without unlock estimates drive time reasonably instead of 12 hours`() {
+    fun `overnight commute of 60km without unlock marks start time unreliable instead of faking start`() {
         val yesterdayPark = TripCheckpoint(
             vin = vin,
             timestampEpochMs = 1_000_000L,
@@ -263,8 +265,175 @@ class TripReconciliationEngineTest {
 
         assertNotNull(record)
         assertEquals(60.0, record!!.distanceKm, 0.01)
-        val durationMs = record.endTimeEpochMs - record.startTimeEpochMs
-        assertTrue("即便超过50km长途，经历隔夜停放时历时也应被合理反推，不得跨越12小时", durationMs < 3 * 3600 * 1000L)
+        assertFalse("跨隔夜未捕获出发时刻应降级为仅显示到达时间", record.startTimeReliable)
+        assertTrue(record.shouldDegradeToArrivalOnly())
+        assertEquals(arrivalNextMorning.timestampEpochMs, record.startTimeEpochMs)
+    }
+
+    @Test
+    fun `stationary parked polls advance baseline timestamp so previous trip end time is not reused`() {
+        val parkAt1356 = TripCheckpoint(
+            vin = vin,
+            timestampEpochMs = 1_000_000L,
+            mileage = 23320.0,
+            soc = 85.0,
+            isDriving = false,
+            gear = "P",
+            locationName = "大型生态停车场"
+        )
+        // 15:56 原地静止刷新（距离 0 km）
+        val stillParkedAt1556 = TripCheckpoint(
+            vin = vin,
+            timestampEpochMs = parkAt1356.timestampEpochMs + 120 * 60 * 1000L,
+            mileage = 23320.0,
+            soc = 84.8,
+            isDriving = false,
+            gear = "P",
+            locationName = "大型生态停车场"
+        )
+        val (midRecord, parkedBaseline) = TripReconciliationEngine.reconcile(
+            previous = parkAt1356,
+            current = stillParkedAt1556,
+            batteryCapacityKwh = capacity,
+            pricePerKwh = price
+        )
+        assertNull(midRecord)
+        assertEquals(
+            "静止未移动时检查点时间戳应推进到最新确认驻车时刻",
+            stillParkedAt1556.timestampEpochMs,
+            parkedBaseline.timestampEpochMs
+        )
+        assertEquals(84.8, parkedBaseline.soc, 0.01)
+        assertNull(parkedBaseline.departureEpochMs)
+    }
+
+    @Test
+    fun `transition from parked to driving anchors exact departure time and preserves it through arrival`() {
+        val parkAt1356 = TripCheckpoint(
+            vin = vin,
+            timestampEpochMs = 1_000_000L,
+            mileage = 23320.0,
+            soc = 85.0,
+            isDriving = false,
+            gear = "P",
+            locationName = "大型生态停车场"
+        )
+        // 16:20 刚挂 D 挡起步（位移 0.1 km）
+        val departAt1620 = TripCheckpoint(
+            vin = vin,
+            timestampEpochMs = parkAt1356.timestampEpochMs + 144 * 60 * 1000L,
+            mileage = 23320.1,
+            soc = 85.0,
+            isDriving = true,
+            gear = "D",
+            locationName = "大型生态停车场"
+        )
+        val (mid1, drivingCp1) = TripReconciliationEngine.reconcile(parkAt1356, departAt1620, capacity, price)
+        assertNull(mid1)
+        assertTrue(drivingCp1.isDriving)
+        assertEquals(departAt1620.timestampEpochMs, drivingCp1.departureEpochMs)
+
+        // 16:30 行驶途中继续轮询（位移 5.0 km），不得覆盖已锚定的 16:20 出发时刻
+        val cruisingAt1630 = TripCheckpoint(
+            vin = vin,
+            timestampEpochMs = departAt1620.timestampEpochMs + 10 * 60 * 1000L,
+            mileage = 23325.0,
+            soc = 84.2,
+            isDriving = true,
+            gear = "D"
+        )
+        val (mid2, drivingCp2) = TripReconciliationEngine.reconcile(drivingCp1, cruisingAt1630, capacity, price)
+        assertNull(mid2)
+        assertEquals(departAt1620.timestampEpochMs, drivingCp2.departureEpochMs)
+
+        // 16:40 到达美联M·PARK购物中心挂 P 挡（共行驶 9.0 km）
+        val arriveAt1640 = TripCheckpoint(
+            vin = vin,
+            timestampEpochMs = departAt1620.timestampEpochMs + 20 * 60 * 1000L,
+            mileage = 23329.0,
+            soc = 83.4,
+            isDriving = false,
+            gear = "P",
+            locationName = "美联M·PARK购物中心"
+        )
+        val (record, nextBaseline) = TripReconciliationEngine.reconcile(drivingCp2, arriveAt1640, capacity, price)
+        assertNotNull(record)
+        assertTrue(record!!.startTimeReliable)
+        assertFalse(record.shouldDegradeToArrivalOnly())
+        assertEquals(9.0, record.distanceKm, 0.01)
+        assertEquals("应以 16:20 起步时刻为出发时间而非 13:56", departAt1620.timestampEpochMs, record.startTimeEpochMs)
+        assertEquals(arriveAt1640.timestampEpochMs, record.endTimeEpochMs)
+        assertEquals(20 * 60 * 1000L, record.endTimeEpochMs - record.startTimeEpochMs)
+        assertNull("结算后新驻车锚点应清空 departureEpochMs", nextBaseline.departureEpochMs)
+    }
+
+    @Test
+    fun `unobserved 2h43m parking before 9km drive degrades honestly to arrival-only instead of 3kmh`() {
+        val parkAt1356 = TripCheckpoint(
+            vin = vin,
+            timestampEpochMs = 1_000_000L,
+            mileage = 23320.0,
+            soc = 85.0,
+            isDriving = false,
+            gear = "P",
+            locationName = "大型生态停车场"
+        )
+        // 无任何中间刷新、无 App 解锁，2小时43分后行驶 9.0km 到达
+        val arriveAt1640 = TripCheckpoint(
+            vin = vin,
+            timestampEpochMs = parkAt1356.timestampEpochMs + 163 * 60 * 1000L,
+            mileage = 23329.0,
+            soc = 83.4,
+            isDriving = false,
+            gear = "P",
+            locationName = "美联M·PARK购物中心"
+        )
+        val (record, _) = TripReconciliationEngine.reconcile(parkAt1356, arriveAt1640, capacity, price)
+        assertNotNull(record)
+        assertEquals(9.0, record!!.distanceKm, 0.01)
+        assertFalse("未捕获出发点且 9km 跨 2小时43分（均速 3.3km/h）必须标记出发时间不可靠", record.startTimeReliable)
+        assertTrue("卡片应降级为仅显示 16:40 到达", record.shouldDegradeToArrivalOnly())
+        assertEquals(arriveAt1640.timestampEpochMs, record.startTimeEpochMs)
+        assertEquals(arriveAt1640.timestampEpochMs, record.endTimeEpochMs)
+    }
+
+    @Test
+    fun `legacy stored abnormal record degrades to arrival-only while normal congested trips stay intact`() {
+        val endMs = 1_700_000_000_000L
+        // 已有旧版本落盘的异常记录（startTimeReliable 默认为 true，13:56 -> 16:40，9.0 km）
+        val legacyBadRecord = TripRecord(
+            id = "legacy-bad",
+            vin = vin,
+            startTimeEpochMs = endMs - 163 * 60 * 1000L,
+            endTimeEpochMs = endMs,
+            startMileage = 23320.0,
+            endMileage = 23329.0,
+            distanceKm = 9.0,
+            startSoc = 85.0,
+            endSoc = 83.4,
+            consumedKwh = 1.1,
+            avgKwhPer100Km = 12.2,
+            estimatedCostYuan = 0.47,
+            startLocation = "大型生态停车场",
+            endLocation = "美联M·PARK购物中心"
+        )
+        assertTrue("历史遗留的 2小时43分/9km 脏数据应自动降级显示到达时间", legacyBadRecord.shouldDegradeToArrivalOnly())
+
+        // 正常行程：26 分钟行驶 20.0 km（均速 46 km/h）
+        val normalTrip = legacyBadRecord.copy(
+            id = "normal",
+            startTimeEpochMs = endMs - 26 * 60 * 1000L,
+            distanceKm = 20.0
+        )
+        assertFalse(normalTrip.shouldDegradeToArrivalOnly())
+
+        // 晚高峰堵车：40 分钟行驶 8.0 km（均速 12 km/h）
+        val congestedTrip = legacyBadRecord.copy(
+            id = "congested",
+            startTimeEpochMs = endMs - 40 * 60 * 1000L,
+            distanceKm = 8.0
+        )
+        assertFalse("正常堵车行程不得误降级", congestedTrip.shouldDegradeToArrivalOnly())
     }
 
     @Test
@@ -522,6 +691,26 @@ class TripReconciliationEngineTest {
         assertEquals(record.consumedKwh, parsed.consumedKwh, 0.01)
         assertEquals(record.startLocation, parsed.startLocation)
         assertEquals(record.endLocation, parsed.endLocation)
+        assertTrue(parsed.startTimeReliable)
+
+        // Verify startTimeReliable=false and TripCheckpoint.departureEpochMs JSON round-trip
+        val unreliable = record.copy(startTimeReliable = false)
+        val parsedUnreliable = TripRecord.fromJson(unreliable.toJson())
+        assertNotNull(parsedUnreliable)
+        assertFalse(parsedUnreliable!!.startTimeReliable)
+
+        val checkpointWithDep = TripCheckpoint(
+            vin = vin,
+            timestampEpochMs = 1000L,
+            mileage = 23300.0,
+            soc = 90.0,
+            isDriving = true,
+            gear = "D",
+            departureEpochMs = 1500L
+        )
+        val parsedCp = TripCheckpoint.fromJson(checkpointWithDep.toJson())
+        assertNotNull(parsedCp)
+        assertEquals(1500L, parsedCp!!.departureEpochMs)
     }
 
     @Test
@@ -632,5 +821,79 @@ class TripReconciliationEngineTest {
 
         assertNull("加油未行驶不生成行程单", intermediateRecord)
         assertEquals("基准燃油百分比应自动校准为满油 100%", 100.0, nextCheckpoint.fuelSoc!!, 0.01)
+    }
+
+    @Test
+    fun `shouldBackfillEndLocation fills missing destination within 12h while parked and protects resolved or driving trips`() {
+        val endMs = 1_700_000_000_000L
+        val missingEndRecord = TripRecord(
+            id = "trip-1",
+            vin = "VIN_1",
+            startTimeEpochMs = endMs - 10 * 60 * 1000L,
+            endTimeEpochMs = endMs,
+            startMileage = 1000.0,
+            endMileage = 1005.0,
+            distanceKm = 5.0,
+            startSoc = 80.0,
+            endSoc = 78.7,
+            consumedKwh = 0.9,
+            avgKwhPer100Km = 18.0,
+            estimatedCostYuan = 0.39,
+            startLocation = "吾悦华府A区",
+            endLocation = null
+        )
+        val parkedSameSpot = TripCheckpoint(
+            vin = "VIN_1",
+            timestampEpochMs = endMs + 2 * 3600 * 1000L,
+            mileage = 1005.0,
+            soc = 78.7,
+            isDriving = false,
+            gear = "P"
+        )
+
+        // 停车 2 小时后（超过旧版 30 分钟窗口，仍在 12 小时内且未移动）应允许补齐缺失终点
+        assertTrue(
+            TripRecordStore.shouldBackfillEndLocation(
+                latestRecord = missingEndRecord,
+                checkpoint = parkedSameSpot,
+                nowEpochMs = endMs + 2 * 3600 * 1000L
+            )
+        )
+
+        // 超过 12 小时不再回填
+        assertFalse(
+            TripRecordStore.shouldBackfillEndLocation(
+                latestRecord = missingEndRecord,
+                checkpoint = parkedSameSpot,
+                nowEpochMs = endMs + 13 * 3600 * 1000L
+            )
+        )
+
+        // 已重新出发进入行驶态时禁止回填
+        assertFalse(
+            TripRecordStore.shouldBackfillEndLocation(
+                latestRecord = missingEndRecord,
+                checkpoint = parkedSameSpot.copy(isDriving = true, gear = "D"),
+                nowEpochMs = endMs + 5 * 60 * 1000L
+            )
+        )
+
+        // 停车后已发生 >= 0.2km 位移时禁止回填
+        assertFalse(
+            TripRecordStore.shouldBackfillEndLocation(
+                latestRecord = missingEndRecord,
+                checkpoint = parkedSameSpot.copy(mileage = 1005.3),
+                nowEpochMs = endMs + 5 * 60 * 1000L
+            )
+        )
+
+        // 已有有效终点时绝不覆盖
+        assertFalse(
+            TripRecordStore.shouldBackfillEndLocation(
+                latestRecord = missingEndRecord.copy(endLocation = "市民中心"),
+                checkpoint = parkedSameSpot,
+                nowEpochMs = endMs + 5 * 60 * 1000L
+            )
+        )
     }
 }

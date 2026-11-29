@@ -197,6 +197,7 @@ class MainActivity : ComponentActivity() {
     private var vehicleAddress by mutableStateOf<GeocodedAddress?>(null)
     private var liveWeather by mutableStateOf<com.leapauto.app.weather.LiveWeather?>(null)
     @Volatile private var lastGeocodedLocation: Pair<Double, Double>? = null
+    @Volatile private var geocodingInFlightLocation: Pair<Double, Double>? = null
     private var statusError by mutableStateOf("")
     private var controlFeedback by mutableStateOf<ControlFeedback?>(null)
     private var chargingControlFeedback by mutableStateOf<ControlFeedback?>(null)
@@ -893,13 +894,17 @@ class MainActivity : ComponentActivity() {
                     val vehicleMask = plan.cycles?.let { ChargePlanCyclesHelper.toVehicleMask(it) } ?: "1,1,1,1,1,1,1"
                     val chargingProtected = System.currentTimeMillis() - lastChargingSettingsActionEpochMs < 15_000L
                     if (!chargingProtected) {
+                        val normalizedBeginTime = WidgetStatusMapper.normalizeScheduledStartTime(plan.beginTime)
                         sessionStore.saveScheduledChargeEnabled(targetVin, plan.isEnable)
-                        plan.beginTime?.let { sessionStore.saveScheduledChargeStartTime(targetVin, it) }
+                        normalizedBeginTime?.let { sessionStore.saveScheduledChargeStartTime(targetVin, it) }
                         plan.endTime?.let { sessionStore.saveScheduledChargeEndTime(targetVin, it) }
                         sessionStore.saveScheduledChargeCycles(targetVin, vehicleMask)
                         sessionStore.saveScheduledChargeCirculation(targetVin, plan.circulation)
                         sessionStore.saveScheduledChargeContinueUntilLimit(targetVin, plan.recharge)
                         plan.percent?.let { sessionStore.saveHealthyChargeLimit(targetVin, it) }
+                        if (session.selectedVin == targetVin && normalizedBeginTime != null) {
+                            ControlWidget.refreshData(applicationContext)
+                        }
                     }
 
                     // 进一步从云端直接查询健康充电控制策略 (queryPushState)，闭环更新开关状态与目标限额
@@ -1576,14 +1581,18 @@ class MainActivity : ComponentActivity() {
         optimisticHealthyChargeLimitSoc = null
         optimisticHealthyChargeEnabled = null
         lastChargingSettingsActionEpochMs = 0L
+        clearAllComfortOptimisticStates()
         clearPendingPinProtectedAction(cancel = true)
         ErrorLogs.repository.clear()
         energyCacheStore.clearAll()
         operationGeneration += 1L
-        (availableVehicles.map { it.vin } + session.selectedVin)
+        val allKnownVins = (availableVehicles.map { it.vin } + session.selectedVin)
             .filter(String::isNotBlank)
             .distinct()
-            .forEach(sessionStore::clearVehiclePowerTypeConfirmation)
+        allKnownVins.forEach { vin ->
+            sessionStore.clearVehiclePowerTypeConfirmation(vin)
+            sessionStore.clearRearSeatUnsupportedFlags(vin)
+        }
         sessionStore.clear()
         sessionStore.saveOpPassword("")
         session = sessionStore.load()
@@ -1605,6 +1614,7 @@ class MainActivity : ComponentActivity() {
         vehicleAddress = null
         liveWeather = null
         lastGeocodedLocation = null
+        geocodingInFlightLocation = null
         statusError = ""
         controlFeedback = null
         climateOptimisticGuard = null
@@ -1957,6 +1967,7 @@ class MainActivity : ComponentActivity() {
         sessionStore.saveScheduledChargeContinueUntilLimit(vin, continueUntilLimit)
         sessionStore.saveScheduledChargeCirculation(vin, circulation)
         sessionStore.saveScheduledChargeCycles(vin, vehicleCycles)
+        ControlWidget.refreshData(applicationContext)
         healthyChargeLimitSoc = targetSoc
         scheduledChargeEnabled = scheduledEnabled
         scheduledChargeStartTime = startTime
@@ -2199,7 +2210,8 @@ class MainActivity : ComponentActivity() {
         val defaultRightRearVent = if (!configured && s != null) (s.rightRearSeatVentilation ?: 0) > 0 else sessionStore.loadScheduledAcRightRearVent(vin)
         val defaultSteeringWheelHeating = if (!configured && s != null) s.steeringWheelHeating == true else sessionStore.loadScheduledAcSteeringWheelHeating(vin)
 
-        return ScheduledAcPlan(
+        val carType = availableVehicles.firstOrNull { it.vin == vin }?.carType ?: session.selectedCarType
+        val rawPlan = ScheduledAcPlan(
             enabled = sessionStore.loadScheduledAcEnabled(vin),
             startTime = sessionStore.loadScheduledAcStartTime(vin),
             days = sessionStore.loadScheduledAcDays(vin),
@@ -2220,6 +2232,12 @@ class MainActivity : ComponentActivity() {
             rightRearHeating = defaultRightRearHeating,
             rightRearVent = defaultRightRearVent,
             steeringWheelHeating = defaultSteeringWheelHeating
+        )
+        return RearSeatComfortPolicy.sanitizeScheduledPlan(
+            plan = rawPlan,
+            carType = carType,
+            heatingUnsupported = sessionStore.isRearSeatHeatingUnsupported(vin),
+            ventilationUnsupported = sessionStore.isRearSeatVentilationUnsupported(vin)
         )
     }
 
@@ -2280,12 +2298,18 @@ class MainActivity : ComponentActivity() {
     private fun applyScheduledAirConditioning(plan: ScheduledAcPlan) {
         val vin = session.selectedVin
         val generation = session.generation
+        val sanitizedPlan = RearSeatComfortPolicy.sanitizeScheduledPlan(
+            plan = plan,
+            carType = session.selectedCarType,
+            heatingUnsupported = sessionStore.isRearSeatHeatingUnsupported(vin),
+            ventilationUnsupported = sessionStore.isRearSeatVentilationUnsupported(vin)
+        )
         // 始终立即持久化到本地存储，确保用户在未开启或开启态下的各项偏好均能稳定回显
-        persistScheduledAcPlan(vin, plan)
-        scheduledAcPlan = plan
+        persistScheduledAcPlan(vin, sanitizedPlan)
+        scheduledAcPlan = sanitizedPlan
 
         // 若预约未启用，仅更新本地偏好供回显与下次开启，不向车端发起网络下发
-        if (!plan.enabled) {
+        if (!sanitizedPlan.enabled) {
             ScheduledAcScheduler.cancel(applicationContext, vin)
             return
         }
@@ -2297,7 +2321,7 @@ class MainActivity : ComponentActivity() {
                 if (session.selectedVin != vin || session.generation != generation) return@execute
                 val api = LeapmotorApi(session)
                 val savedPin = sessionStore.loadOpPassword().orEmpty()
-                val resp = api.setScheduledAirConditioning(plan, savedPin)
+                val resp = api.setScheduledAirConditioning(sanitizedPlan, savedPin)
                 val code = resp.optInt("code", resp.optInt("result", -1))
                 val msg = resp.optString("msg", resp.optString("message", ""))
                 val success = code == 200 || code == 0
@@ -2653,6 +2677,8 @@ class MainActivity : ComponentActivity() {
         }
         val refreshClimateRevision = climateStatusRevision
         val refreshEpoch = backgroundEpoch
+        val refreshVin = session.selectedVin
+        val refreshCarType = session.selectedCarType
         busy(showBusy = !silent) { generation ->
             val chargingRefreshStartedAtMs = android.os.SystemClock.elapsedRealtime()
             val chargingRefreshRevision = chargingControlRevision
@@ -2724,9 +2750,17 @@ class MainActivity : ComponentActivity() {
                     )
                     else -> null
                 }
-                val parsed = try { parseStatus(signalMap).copy(
-                    locationSummary = locationSummary
-                ) } catch (e: Exception) {
+                val parsed = try {
+                    val isCurrentRefresh = refreshEpoch == backgroundEpoch && session.selectedVin == refreshVin
+                    parseStatus(
+                        m = signalMap,
+                        targetVin = refreshVin,
+                        targetCarType = refreshCarType,
+                        allowRearSelfHeal = isCurrentRefresh
+                    ).copy(
+                        locationSummary = locationSummary
+                    )
+                } catch (e: Exception) {
                     ErrorLogs.repository.record(ErrorLogEntry(System.currentTimeMillis(), ErrorLogCategory.PARSE_FAILURE, "vehicle_state_parse", appVersion = BuildConfig.VERSION_NAME, message = e.message ?: e.toString()))
                     throw e
                 }
@@ -2745,10 +2779,10 @@ class MainActivity : ComponentActivity() {
                         ?: signalMap.optString("1010").takeIf { it.isNotBlank() }
                         ?: parsed.gearStatus
                     val exactCurrentLocation = locationSnapshot?.location?.let { loc ->
-                        VehicleLocationGeocoder.getCachedAddress(loc.latitude, loc.longitude)?.let {
-                            it.shortAddress ?: it.fullAddress
+                        VehicleLocationGeocoder.getCachedAddress(loc.latitude, loc.longitude)?.let { addr ->
+                            addr.shortAddress.ifBlank { addr.fullAddress }.takeIf { it.isNotBlank() }
                         }
-                    } ?: (vehicleAddress?.shortAddress ?: vehicleAddress?.fullAddress)
+                    }
 
                     val fuelSocPercent = VehicleStatusMapper.fuelSocPercent(signalMap)?.toDouble()
 
@@ -2801,6 +2835,10 @@ class MainActivity : ComponentActivity() {
                     windowOpen = parsed.windowStatusAvailable && parsed.openWindows.isNotEmpty(),
                     cabinTemperature = VehicleStatusMapper.cabinTemperature(signalMap)
                 )
+                if (System.currentTimeMillis() - lastChargingSettingsActionEpochMs >= 15_000L) {
+                    WidgetStatusMapper.normalizeScheduledStartTime(signalMap.optString("chargeScheduleStart"))
+                        ?.let { sessionStore.saveScheduledChargeStartTime(session.selectedVin, it) }
+                }
                 ControlWidget.updateSyncCadence(this@MainActivity, parsed.isDriving)
                 ControlWidget.refreshData(this@MainActivity)
                 runOnMain(generation) {
@@ -2990,7 +3028,7 @@ class MainActivity : ComponentActivity() {
                             scheduledChargeEnabled = schedEnabled
                             sessionStore.saveScheduledChargeEnabled(session.selectedVin, schedEnabled)
                         }
-                        parsed.chargeScheduleStart?.let { start ->
+                        WidgetStatusMapper.normalizeScheduledStartTime(signalMap.optString("chargeScheduleStart"))?.let { start ->
                             scheduledChargeStartTime = start
                             sessionStore.saveScheduledChargeStartTime(session.selectedVin, start)
                         }
@@ -3221,6 +3259,8 @@ class MainActivity : ComponentActivity() {
         invalidateBackgroundTasks()
         clearChargingControlState()
         clearBluetoothState(closePage = true)
+        cancelPendingControlStatusRefreshes()
+        clearAllComfortOptimisticStates()
         session.selectedVin = target.vin
         session.selectedCarType = target.carType
         session.selectedNickname = target.nickname
@@ -3238,6 +3278,17 @@ class MainActivity : ComponentActivity() {
             defaultPowerType = defaultPower
         )
 
+        status = null
+        statusError = ""
+        controlFeedback = null
+        vehicleLocationSnapshot = null
+        vehicleLocationSnapshotState = null
+        vehicleAddress = null
+        liveWeather = null
+        lastGeocodedLocation = null
+        geocodingInFlightLocation = null
+        energyState = EnergyAnalyticsState.Idle
+
         healthyChargeLimitSoc = sessionStore.loadHealthyChargeLimit(target.vin)
         scheduledChargeEnabled = sessionStore.loadScheduledChargeEnabled(target.vin)
         scheduledChargeStartTime = sessionStore.loadScheduledChargeStartTime(target.vin)
@@ -3252,16 +3303,6 @@ class MainActivity : ComponentActivity() {
         scheduledAcCapability = sessionStore.loadScheduledAcCapability(target.vin)
         ThemeManager.updateCurrentVehicle3DSupported(this, target.vin)
         selectedThemeId = ThemeManager.getActiveThemeId(this, target.vin)
-
-        status = null
-        statusError = ""
-        controlFeedback = null
-        vehicleLocationSnapshot = null
-        vehicleLocationSnapshotState = null
-        vehicleAddress = null
-        liveWeather = null
-        lastGeocodedLocation = null
-        energyState = EnergyAnalyticsState.Idle
         energyLastSuccessAt = 0L
         vehicleImageVersion++
 
@@ -3349,6 +3390,10 @@ class MainActivity : ComponentActivity() {
         commandName.startsWith("driverSeatVentilation_") -> optimisticDriverSeatVentilation == null
         commandName.startsWith("passengerSeatHeating_") -> optimisticPassengerSeatHeating == null
         commandName.startsWith("passengerSeatVentilation_") -> optimisticPassengerSeatVentilation == null
+        commandName.startsWith("leftRearSeatHeating_") -> optimisticLeftRearSeatHeating == null
+        commandName.startsWith("leftRearSeatVentilation_") -> optimisticLeftRearSeatVentilation == null
+        commandName.startsWith("rightRearSeatHeating_") -> optimisticRightRearSeatHeating == null
+        commandName.startsWith("rightRearSeatVentilation_") -> optimisticRightRearSeatVentilation == null
         commandName.startsWith("steeringWheelHeating") -> optimisticSteeringWheelHeating == null
         commandName.startsWith("rearviewMirrorHeating") -> optimisticRearviewMirrorHeating == null
         commandName.startsWith("fridge") -> optimisticFridgeStatus == null
@@ -3868,7 +3913,12 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun parseStatus(m: JSONObject): VehicleStatus {
+    private fun parseStatus(
+        m: JSONObject,
+        targetVin: String = session.selectedVin,
+        targetCarType: String = session.selectedCarType,
+        allowRearSelfHeal: Boolean = true
+    ): VehicleStatus {
         val tires = listOf(
             Triple("左前", "leftFrontTirePressure", "leftFrontTirePressureState") ,
             Triple("右前", "rightFrontTirePressure", "rightFrontTirePressureState"),
@@ -3969,6 +4019,24 @@ class MainActivity : ComponentActivity() {
             else -> false
         }
 
+        // 先按双侧统一自愈二排加热/通风标记（左或右任一出现 1..3 档即同步恢复双侧展示，避免单轮不对称）
+        val (resolvedLeftRearHeat, resolvedRightRearHeat) = resolveRearSeatPairLevels(
+            vin = targetVin,
+            carType = targetCarType,
+            rawLeft = m.opt("leftRearSeatHeating"),
+            rawRight = m.opt("rightRearSeatHeating"),
+            feature = RearSeatComfortFeature.HEATING,
+            allowSelfHeal = allowRearSelfHeal
+        )
+        val (resolvedLeftRearVent, resolvedRightRearVent) = resolveRearSeatPairLevels(
+            vin = targetVin,
+            carType = targetCarType,
+            rawLeft = m.opt("leftRearSeatVentilation"),
+            rawRight = m.opt("rightRearSeatVentilation"),
+            feature = RearSeatComfortFeature.VENTILATION,
+            allowSelfHeal = allowRearSelfHeal
+        )
+
         return VehicleStatus(
             soc = effectiveSoc,
             chargeSoc = ChargeStatus.socPercent(m.opt("soc")),
@@ -4040,10 +4108,10 @@ class MainActivity : ComponentActivity() {
             driverSeatVentilation = m.opt("driverSeatVentilation")?.toString()?.toIntOrNull(),
             passengerSeatHeating = m.opt("passengerSeatHeating")?.toString()?.toIntOrNull(),
             passengerSeatVentilation = m.opt("passengerSeatVentilation")?.toString()?.toIntOrNull(),
-            leftRearSeatHeating = if (RearSeatComfortPolicy.supportsRearSeats(session.selectedCarType)) m.opt("leftRearSeatHeating")?.toString()?.toIntOrNull() else null,
-            leftRearSeatVentilation = if (RearSeatComfortPolicy.supportsRearSeats(session.selectedCarType)) m.opt("leftRearSeatVentilation")?.toString()?.toIntOrNull() else null,
-            rightRearSeatHeating = if (RearSeatComfortPolicy.supportsRearSeats(session.selectedCarType)) m.opt("rightRearSeatHeating")?.toString()?.toIntOrNull() else null,
-            rightRearSeatVentilation = if (RearSeatComfortPolicy.supportsRearSeats(session.selectedCarType)) m.opt("rightRearSeatVentilation")?.toString()?.toIntOrNull() else null,
+            leftRearSeatHeating = resolvedLeftRearHeat,
+            leftRearSeatVentilation = resolvedLeftRearVent,
+            rightRearSeatHeating = resolvedRightRearHeat,
+            rightRearSeatVentilation = resolvedRightRearVent,
             steeringWheelHeating = (m.opt("steeringWheelHeating")?.toString()?.toIntOrNull() ?: if (m.optBool("steeringWheelHeating") == true) 2 else 0) > 0,
             steeringWheelHeatingLevel = m.opt("steeringWheelHeating")?.toString()?.toIntOrNull()
                 ?: if (m.optBool("steeringWheelHeating") == true) 2 else 0,
@@ -4194,41 +4262,64 @@ class MainActivity : ComponentActivity() {
     private fun maybeUpdateVehicleAddress(snapshot: VehicleLocationSnapshot) {
         val lat = snapshot.location.latitude
         val lng = snapshot.location.longitude
+        val targetVin = session.selectedVin
         val last = lastGeocodedLocation
         if (last != null &&
             kotlin.math.abs(last.first - lat) < 0.0002 &&
             kotlin.math.abs(last.second - lng) < 0.0002 &&
             vehicleAddress != null
         ) {
+            val existingLoc = vehicleAddress?.let { it.shortAddress.ifBlank { it.fullAddress } }.orEmpty()
+            if (existingLoc.isNotBlank() && targetVin.isNotBlank()) {
+                com.leapauto.app.trip.TripRecordStore(applicationContext)
+                    .updateLatestLocation(targetVin, existingLoc)
+            }
             return
         }
-        lastGeocodedLocation = lat to lng
+        val inFlight = geocodingInFlightLocation
+        if (inFlight != null &&
+            kotlin.math.abs(inFlight.first - lat) < 0.0002 &&
+            kotlin.math.abs(inFlight.second - lng) < 0.0002
+        ) {
+            return
+        }
+        geocodingInFlightLocation = lat to lng
         val generation = operationGeneration
         asyncWorker.execute {
-            val address = VehicleLocationGeocoder.reverseGeocode(lat, lng, context = this@MainActivity)
-            if (address != null) {
-                runOnMain(generation) {
-                    vehicleAddress = address
-                    // [FEATURE: TRIP_LOG] Start
-                    val loc = address.shortAddress ?: address.fullAddress
-                    if (!loc.isNullOrBlank()) {
-                        com.leapauto.app.trip.TripRecordStore(applicationContext)
-                            .updateLatestLocation(session.selectedVin, loc)
+            try {
+                val address = VehicleLocationGeocoder.reverseGeocode(lat, lng, context = this@MainActivity)
+                if (address != null) {
+                    val loc = address.shortAddress.ifBlank { address.fullAddress }
+                    if (loc.isNotBlank() && generation == operationGeneration && session.selectedVin == targetVin) {
+                        lastGeocodedLocation = lat to lng
                     }
-                    // [FEATURE: TRIP_LOG] End
-                }
-                if (address.adcode.isNotBlank()) {
-                    val currentVin = session.selectedVin
-                    val weather = com.leapauto.app.weather.AmapWeatherService.fetchLiveWeather(
-                        adcode = address.adcode,
-                        vin = currentVin,
-                        context = this@MainActivity
-                    )
-                    if (weather != null) {
-                        runOnMain(generation) {
-                            liveWeather = weather
+                    runOnMain(generation) {
+                        if (session.selectedVin != targetVin) return@runOnMain
+                        vehicleAddress = address
+                        // [FEATURE: TRIP_LOG] Start
+                        if (loc.isNotBlank()) {
+                            com.leapauto.app.trip.TripRecordStore(applicationContext)
+                                .updateLatestLocation(targetVin, loc)
+                        }
+                        // [FEATURE: TRIP_LOG] End
+                    }
+                    if (address.adcode.isNotBlank() && generation == operationGeneration && session.selectedVin == targetVin) {
+                        val weather = com.leapauto.app.weather.AmapWeatherService.fetchLiveWeather(
+                            adcode = address.adcode,
+                            vin = targetVin,
+                            context = this@MainActivity
+                        )
+                        if (weather != null) {
+                            runOnMain(generation) {
+                                if (session.selectedVin != targetVin) return@runOnMain
+                                liveWeather = weather
+                            }
                         }
                     }
+                }
+            } finally {
+                if (geocodingInFlightLocation == (lat to lng)) {
+                    geocodingInFlightLocation = null
                 }
             }
         }
@@ -4602,6 +4693,7 @@ class MainActivity : ComponentActivity() {
 
         val sentryTarget = commandName?.let(SentryModeControlPolicy::targetEnabled)
         val started = System.currentTimeMillis()
+        val commandVin = session.selectedVin
         activeControlCommandName = effectiveCmdName
 
         val preControlStatus = status
@@ -4767,37 +4859,41 @@ class MainActivity : ComponentActivity() {
                     val lvl = effectiveCmdName.removePrefix("leftRearSeatHeating_").toIntOrNull() ?: 0
                     lastComfortActionEpochMs = System.currentTimeMillis()
                     optimisticLeftRearSeatHeating = lvl
-                    if (lvl > 0) optimisticLeftRearSeatVentilation = 0
+                    val hasOpposite = status?.leftRearSeatVentilation != null
+                    if (lvl > 0 && hasOpposite) optimisticLeftRearSeatVentilation = 0
                     status = status?.copy(
                         leftRearSeatHeating = lvl,
-                        leftRearSeatVentilation = if (lvl > 0) 0 else status?.leftRearSeatVentilation
+                        leftRearSeatVentilation = if (lvl > 0 && hasOpposite) 0 else status?.leftRearSeatVentilation
                     )
                 } else if (effectiveCmdName.startsWith("leftRearSeatVentilation_")) {
                     val lvl = effectiveCmdName.removePrefix("leftRearSeatVentilation_").toIntOrNull() ?: 0
                     lastComfortActionEpochMs = System.currentTimeMillis()
                     optimisticLeftRearSeatVentilation = lvl
-                    if (lvl > 0) optimisticLeftRearSeatHeating = 0
+                    val hasOpposite = status?.leftRearSeatHeating != null
+                    if (lvl > 0 && hasOpposite) optimisticLeftRearSeatHeating = 0
                     status = status?.copy(
                         leftRearSeatVentilation = lvl,
-                        leftRearSeatHeating = if (lvl > 0) 0 else status?.leftRearSeatHeating
+                        leftRearSeatHeating = if (lvl > 0 && hasOpposite) 0 else status?.leftRearSeatHeating
                     )
                 } else if (effectiveCmdName.startsWith("rightRearSeatHeating_")) {
                     val lvl = effectiveCmdName.removePrefix("rightRearSeatHeating_").toIntOrNull() ?: 0
                     lastComfortActionEpochMs = System.currentTimeMillis()
                     optimisticRightRearSeatHeating = lvl
-                    if (lvl > 0) optimisticRightRearSeatVentilation = 0
+                    val hasOpposite = status?.rightRearSeatVentilation != null
+                    if (lvl > 0 && hasOpposite) optimisticRightRearSeatVentilation = 0
                     status = status?.copy(
                         rightRearSeatHeating = lvl,
-                        rightRearSeatVentilation = if (lvl > 0) 0 else status?.rightRearSeatVentilation
+                        rightRearSeatVentilation = if (lvl > 0 && hasOpposite) 0 else status?.rightRearSeatVentilation
                     )
                 } else if (effectiveCmdName.startsWith("rightRearSeatVentilation_")) {
                     val lvl = effectiveCmdName.removePrefix("rightRearSeatVentilation_").toIntOrNull() ?: 0
                     lastComfortActionEpochMs = System.currentTimeMillis()
                     optimisticRightRearSeatVentilation = lvl
-                    if (lvl > 0) optimisticRightRearSeatHeating = 0
+                    val hasOpposite = status?.rightRearSeatHeating != null
+                    if (lvl > 0 && hasOpposite) optimisticRightRearSeatHeating = 0
                     status = status?.copy(
                         rightRearSeatVentilation = lvl,
-                        rightRearSeatHeating = if (lvl > 0) 0 else status?.rightRearSeatHeating
+                        rightRearSeatHeating = if (lvl > 0 && hasOpposite) 0 else status?.rightRearSeatHeating
                     )
                 } else if (effectiveCmdName.startsWith("steeringWheelHeating_")) {
                     val lvl = effectiveCmdName.removePrefix("steeringWheelHeating_").toIntOrNull() ?: 0
@@ -4863,6 +4959,7 @@ class MainActivity : ComponentActivity() {
                 var finalText = ControlFeedbackFormatter.success(commandName, command.label)
                 var completed = false
                 var sentryQuerySucceeded = false
+                val rearFeatureForQuery = RearSeatComfortPolicy.featureForCommand(effectiveCmdName)
                 for (i in 0 until ControlResultPollingPolicy.appMaxAttempts) {
                     Thread.sleep(ControlResultPollingPolicy.delayBeforeAttempt(i))
                     val resp = api.queryControlResult(result.msgID)
@@ -4886,6 +4983,11 @@ class MainActivity : ComponentActivity() {
                         finalText = ControlFeedbackFormatter.success(commandName, command.label)
                         completed = true
                         break
+                    } else if (rearFeatureForQuery != null) {
+                        val queryMsg = resp.optString("msg").ifBlank { resp.optString("message") }
+                        if (RearSeatComfortPolicy.isUnsupportedControlError(queryMsg)) {
+                            throw ApiException(queryMsg)
+                        }
                     }
                 }
                 if (!completed) {
@@ -4895,9 +4997,10 @@ class MainActivity : ComponentActivity() {
                     } else {
                         finalText = "指令已发送，车端执行未确认"
                         runOnMain(generation) {
-                            status = preControlStatus
-                            lastComfortActionEpochMs = 0L
-                            optimisticSteeringWheelHeating = null
+                            if (session.selectedVin == commandVin) {
+                                status = preControlStatus
+                                clearAllComfortOptimisticStates()
+                            }
                         }
                     }
                 }
@@ -4933,6 +5036,7 @@ class MainActivity : ComponentActivity() {
                     )
                 )
                 runOnMain(generation) {
+                    if (session.selectedVin != commandVin) return@runOnMain
                     cancelPendingControlStatusRefreshes()
                     lastLockActionEpochMs = 0L
                     optimisticLockState = null
@@ -4942,17 +5046,7 @@ class MainActivity : ComponentActivity() {
                     optimisticWindowPercent = null
                     lastSunroofActionEpochMs = 0L
                     optimisticSunroofOpen = null
-                    lastComfortActionEpochMs = 0L
-                    optimisticDriverSeatHeating = null
-                    optimisticDriverSeatVentilation = null
-                    optimisticPassengerSeatHeating = null
-                    optimisticPassengerSeatVentilation = null
-                    optimisticLeftRearSeatHeating = null
-                    optimisticLeftRearSeatVentilation = null
-                    optimisticRightRearSeatHeating = null
-                    optimisticRightRearSeatVentilation = null
-                    optimisticSteeringWheelHeating = null
-                    optimisticRearviewMirrorHeating = null
+                    clearAllComfortOptimisticStates()
                     lastFridgeActionEpochMs = 0L
                     optimisticFridgeStatus = null
                     status = preControlStatus
@@ -4961,6 +5055,35 @@ class MainActivity : ComponentActivity() {
                             errorMessage = OperationPasswordErrorPolicy.ERROR_PROMPT_MESSAGE,
                             retryAction = { control(command, commandName) }
                         )
+                        return@runOnMain
+                    }
+                    val rearFeature = RearSeatComfortPolicy.featureForCommand(effectiveCmdName)
+                    if (rearFeature != null && RearSeatComfortPolicy.isUnsupportedControlError(e.message)) {
+                        val featureLabel = when (rearFeature) {
+                            RearSeatComfortFeature.HEATING -> {
+                                sessionStore.saveRearSeatHeatingUnsupported(commandVin, true)
+                                status = status?.copy(leftRearSeatHeating = null, rightRearSeatHeating = null)
+                                sessionStore.saveScheduledAcLeftRearHeating(commandVin, false)
+                                sessionStore.saveScheduledAcRightRearHeating(commandVin, false)
+                                val cleanedPlan = scheduledAcPlan.copy(leftRearHeating = false, rightRearHeating = false)
+                                scheduledAcPlan = cleanedPlan
+                                ScheduledAcScheduler.schedule(applicationContext, commandVin, cleanedPlan)
+                                "二排座椅加热"
+                            }
+                            RearSeatComfortFeature.VENTILATION -> {
+                                sessionStore.saveRearSeatVentilationUnsupported(commandVin, true)
+                                status = status?.copy(leftRearSeatVentilation = null, rightRearSeatVentilation = null)
+                                sessionStore.saveScheduledAcLeftRearVent(commandVin, false)
+                                sessionStore.saveScheduledAcRightRearVent(commandVin, false)
+                                val cleanedPlan = scheduledAcPlan.copy(leftRearVent = false, rightRearVent = false)
+                                scheduledAcPlan = cleanedPlan
+                                ScheduledAcScheduler.schedule(applicationContext, commandVin, cleanedPlan)
+                                "二排座椅通风"
+                            }
+                        }
+                        val unsupportedMsg = "当前车辆不支持$featureLabel，已自动隐藏"
+                        controlFeedback = ControlFeedback(unsupportedMsg, ControlFeedbackKind.WARNING)
+                        Toast.makeText(this@MainActivity, unsupportedMsg, Toast.LENGTH_SHORT).show()
                         return@runOnMain
                     }
                     val errMsg = controlFailureMessage(command.label, e)
@@ -4975,6 +5098,49 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun clearAllComfortOptimisticStates() {
+        lastComfortActionEpochMs = 0L
+        optimisticDriverSeatHeating = null
+        optimisticDriverSeatVentilation = null
+        optimisticPassengerSeatHeating = null
+        optimisticPassengerSeatVentilation = null
+        optimisticLeftRearSeatHeating = null
+        optimisticLeftRearSeatVentilation = null
+        optimisticRightRearSeatHeating = null
+        optimisticRightRearSeatVentilation = null
+        optimisticSteeringWheelHeating = null
+        optimisticRearviewMirrorHeating = null
+    }
+
+    private fun resolveRearSeatPairLevels(
+        vin: String,
+        carType: String?,
+        rawLeft: Any?,
+        rawRight: Any?,
+        feature: RearSeatComfortFeature,
+        allowSelfHeal: Boolean
+    ): Pair<Int?, Int?> {
+        if (RearSeatComfortPolicy.isModelExcludedFromRearSeats(carType)) return null to null
+        val parsedLeft = RearSeatComfortPolicy.parseValidSeatLevel(rawLeft)
+        val parsedRight = RearSeatComfortPolicy.parseValidSeatLevel(rawRight)
+        var learnedUnsupported = when (feature) {
+            RearSeatComfortFeature.HEATING -> sessionStore.isRearSeatHeatingUnsupported(vin)
+            RearSeatComfortFeature.VENTILATION -> sessionStore.isRearSeatVentilationUnsupported(vin)
+        }
+        // 双侧统一自愈：左或右任一出现真实开启档位 1..3，立即解除不支持标记，确保同一轮刷新双侧一致展示
+        val hasActiveSignal = (parsedLeft != null && parsedLeft in 1..3) || (parsedRight != null && parsedRight in 1..3)
+        if (allowSelfHeal && hasActiveSignal && learnedUnsupported) {
+            when (feature) {
+                RearSeatComfortFeature.HEATING -> sessionStore.saveRearSeatHeatingUnsupported(vin, false)
+                RearSeatComfortFeature.VENTILATION -> sessionStore.saveRearSeatVentilationUnsupported(vin, false)
+            }
+            learnedUnsupported = false
+        }
+        val left = RearSeatComfortPolicy.resolveRearSeatLevel(carType, rawLeft, learnedUnsupported)
+        val right = RearSeatComfortPolicy.resolveRearSeatLevel(carType, rawRight, learnedUnsupported)
+        return left to right
     }
 
     private fun controlFailureMessage(label: String, error: Exception): String {

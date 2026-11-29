@@ -65,4 +65,135 @@ class WidgetRangeProgressSpecTest {
         assertTrue(pureWarningDrawable.contains("@color/widget_range_track"))
         assertTrue(pureCriticalDrawable.contains("@color/widget_range_track"))
     }
+
+    @Test
+    fun `4x2 status line uses compact translucent microcrystal pill with light and dark drawables`() {
+        val workingDirectory = requireNotNull(System.getProperty("user.dir"))
+        val projectDir = generateSequence(File(workingDirectory)) { it.parentFile ?: return@generateSequence null }
+            .first { File(it, "app").isDirectory }
+        val layoutDocument = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+            .parse(File(projectDir, "app/src/main/res/layout/widget_layout.xml"))
+        val rows = layoutDocument.getElementsByTagName("LinearLayout")
+        val statusContainer = (0 until rows.length).map { rows.item(it) as org.w3c.dom.Element }
+            .single { it.getAttribute("android:id") == "@+id/widgetStatusContainer" }
+        val textViews = layoutDocument.getElementsByTagName("TextView")
+        val statusText = (0 until textViews.length).map { textViews.item(it) as org.w3c.dom.Element }
+            .single { it.getAttribute("android:id") == "@+id/txtWGeneralStatus" }
+
+        assertEquals("19dp", statusContainer.getAttribute("android:layout_height"))
+        assertEquals("6dp", statusContainer.getAttribute("android:paddingStart"))
+        assertEquals("6dp", statusContainer.getAttribute("android:paddingEnd"))
+        assertEquals("@drawable/widget_status_pill_dark", statusContainer.getAttribute("android:background"))
+        assertEquals("11sp", statusText.getAttribute("android:textSize"))
+        assertEquals("end", statusText.getAttribute("android:ellipsize"))
+
+        val allPillFiles = listOf(
+            "widget_status_pill_light.xml",
+            "widget_status_pill_dark.xml",
+            "widget_status_pill_75_light.xml",
+            "widget_status_pill_75_dark.xml",
+            "widget_status_pill_50_light.xml",
+            "widget_status_pill_50_dark.xml",
+            "widget_status_pill_25_light.xml",
+            "widget_status_pill_25_dark.xml",
+            "widget_status_pill_snow.xml",
+            "widget_status_pill_stone.xml",
+            "widget_status_pill_sky.xml"
+        )
+        for (fileName in allPillFiles) {
+            val pill = File(projectDir, "app/src/main/res/drawable/$fileName").readText()
+            assertTrue("$fileName must have 999dp pill corners", pill.contains("android:radius=\"999dp\""))
+            assertTrue("$fileName must have 0.5dp crystal border", pill.contains("android:width=\"0.5dp\""))
+            assertTrue("$fileName must embed 6dp left padding", pill.contains("android:left=\"6dp\""))
+            assertTrue("$fileName must embed 6dp right padding", pill.contains("android:right=\"6dp\""))
+        }
+
+        // Theme-specific real-scene backgrounds pick matching temperature/alpha pills
+        assertEquals(
+            R.drawable.widget_status_pill_snow,
+            ControlWidget.widgetStatusPillBackgroundResource(
+                darkTheme = false,
+                effectiveThemeId = "7",
+                hasThemeBackground = true
+            )
+        )
+        assertEquals(
+            R.drawable.widget_status_pill_stone,
+            ControlWidget.widgetStatusPillBackgroundResource(
+                darkTheme = false,
+                effectiveThemeId = "5",
+                hasThemeBackground = true
+            )
+        )
+        assertEquals(
+            R.drawable.widget_status_pill_sky,
+            ControlWidget.widgetStatusPillBackgroundResource(
+                darkTheme = false,
+                effectiveThemeId = "8",
+                hasThemeBackground = true
+            )
+        )
+        assertEquals(
+            R.drawable.widget_status_pill_dark,
+            ControlWidget.widgetStatusPillBackgroundResource(
+                darkTheme = true,
+                effectiveThemeId = "99",
+                hasThemeBackground = true
+            )
+        )
+
+        // Landscape background keeps full light/dark pills regardless of microcrystal opacity
+        assertEquals(
+            R.drawable.widget_status_pill_light,
+            ControlWidget.widgetStatusPillBackgroundResource(
+                darkTheme = false,
+                opacity = 25,
+                bgStyle = SessionStore.WIDGET_BG_STYLE_LANDSCAPE,
+                hasThemeBackground = false
+            )
+        )
+        assertEquals(
+            R.drawable.widget_status_pill_dark,
+            ControlWidget.widgetStatusPillBackgroundResource(
+                darkTheme = true,
+                opacity = 25,
+                bgStyle = SessionStore.WIDGET_BG_STYLE_LANDSCAPE,
+                hasThemeBackground = false
+            )
+        )
+
+        // Microcrystal background tracks all 4 opacity tiers for light and dark
+        assertEquals(
+            R.drawable.widget_status_pill_light,
+            ControlWidget.widgetStatusPillBackgroundResource(false, 100, SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL)
+        )
+        assertEquals(
+            R.drawable.widget_status_pill_75_light,
+            ControlWidget.widgetStatusPillBackgroundResource(false, 75, SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL)
+        )
+        assertEquals(
+            R.drawable.widget_status_pill_50_light,
+            ControlWidget.widgetStatusPillBackgroundResource(false, 50, SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL)
+        )
+        assertEquals(
+            R.drawable.widget_status_pill_25_light,
+            ControlWidget.widgetStatusPillBackgroundResource(false, 25, SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL)
+        )
+        assertEquals(
+            R.drawable.widget_status_pill_dark,
+            ControlWidget.widgetStatusPillBackgroundResource(true, 100, SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL)
+        )
+        assertEquals(
+            R.drawable.widget_status_pill_75_dark,
+            ControlWidget.widgetStatusPillBackgroundResource(true, 75, SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL)
+        )
+        assertEquals(
+            R.drawable.widget_status_pill_50_dark,
+            ControlWidget.widgetStatusPillBackgroundResource(true, 50, SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL)
+        )
+        assertEquals(
+            R.drawable.widget_status_pill_25_dark,
+            ControlWidget.widgetStatusPillBackgroundResource(true, 25, SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL)
+        )
+    }
 }

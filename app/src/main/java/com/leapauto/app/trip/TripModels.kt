@@ -25,8 +25,20 @@ data class TripRecord(
     val startLocation: String? = null,
     val endLocation: String? = null,
     val type: TripType = TripType.DRIVING,
-    val chargedDuringTrip: Boolean = false
+    val chargedDuringTrip: Boolean = false,
+    val startTimeReliable: Boolean = true
 ) {
+    /**
+     * 判断当前行程卡片是否应当降级为仅展示到达时间（如“今天 · 16:40 到达”），
+     * 避免在漏捕出发时刻时把上一段停车时间错当成出发时间并算出极低的异常均速。
+     */
+    fun shouldDegradeToArrivalOnly(): Boolean {
+        if (!startTimeReliable) return true
+        val durationMs = endTimeEpochMs - startTimeEpochMs
+        if (durationMs <= 0L) return true
+        return TripReconciliationEngine.isImplausibleParkingSpan(distanceKm, durationMs)
+    }
+
     /** 获取格式化的出发地与目的地配对（即使起终点相同也完整呈现，避免吞掉目的地） */
     fun routeDisplayPair(): Pair<String, String>? {
         val start = startLocation?.trim()?.takeIf { it.isNotBlank() }
@@ -53,6 +65,7 @@ data class TripRecord(
         endLocation?.let { put("endLocation", it) }
         put("type", type.name)
         put("chargedDuringTrip", chargedDuringTrip)
+        put("startTimeReliable", startTimeReliable)
     }
 
     companion object {
@@ -73,6 +86,7 @@ data class TripRecord(
             val typeStr = json.optString("type", TripType.DRIVING.name)
             val type = runCatching { TripType.valueOf(typeStr) }.getOrDefault(TripType.DRIVING)
             val charged = json.optBoolean("chargedDuringTrip", false)
+            val startReliable = json.optBoolean("startTimeReliable", true)
             val startMil = json.optDouble("startMileage", 0.0)
             val endMil = json.optDouble("endMileage", startMil + distance)
 
@@ -93,7 +107,8 @@ data class TripRecord(
                 startLocation = startLoc,
                 endLocation = endLoc,
                 type = type,
-                chargedDuringTrip = charged
+                chargedDuringTrip = charged,
+                startTimeReliable = startReliable
             )
         }
     }
@@ -108,7 +123,8 @@ data class TripCheckpoint(
     val isDriving: Boolean,
     val gear: String? = null,
     val locationName: String? = null,
-    val fuelSoc: Double? = null
+    val fuelSoc: Double? = null,
+    val departureEpochMs: Long? = null
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("vin", vin)
@@ -119,6 +135,7 @@ data class TripCheckpoint(
         gear?.let { put("gear", it) }
         locationName?.let { put("locationName", it) }
         fuelSoc?.let { put("fuelSoc", it) }
+        departureEpochMs?.let { put("departureEpochMs", it) }
     }
 
     companion object {
@@ -133,6 +150,9 @@ data class TripCheckpoint(
             val gear = json.optString("gear").takeIf { it.isNotBlank() }
             val loc = json.optString("locationName").takeIf { it.isNotBlank() }
             val fuelSoc = if (json.has("fuelSoc")) json.optDouble("fuelSoc") else null
+            val departureMs = if (json.has("departureEpochMs")) {
+                json.optLong("departureEpochMs", 0L).takeIf { it > 0L }
+            } else null
 
             return TripCheckpoint(
                 vin = vin,
@@ -142,7 +162,8 @@ data class TripCheckpoint(
                 isDriving = driving,
                 gear = gear,
                 locationName = loc,
-                fuelSoc = fuelSoc
+                fuelSoc = fuelSoc,
+                departureEpochMs = departureMs
             )
         }
     }

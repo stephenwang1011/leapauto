@@ -474,7 +474,7 @@ fun LeapAutoScreen(
             MainNavigationTabs.ACCOUNT -> "设置"
             else -> "爱车"
         }
-        else -> "零跑智控"
+        else -> "离谱汽车"
     }
     val appBarSubtitle: String? = if (loggedIn) {
         null
@@ -657,7 +657,7 @@ fun LeapAutoScreen(
             tonalElevation = 0.dp,
             shape = RoundedCornerShape(24.dp),
             title = { Text("登录状态已失效") },
-            text = { Text("你的账号已在其他地方登录，请在零跑智控APP中重新登录后再使用。") },
+            text = { Text("你的账号已在其他地方登录，请在离谱汽车APP中重新登录后再使用。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -1073,11 +1073,19 @@ fun LeapAutoScreen(
                             )
                         }
                         ScreenDestination.SCHEDULED_AC -> {
+                            val effectiveCarType = status?.carType ?: vehicleDisplayModel.ifBlank { vehicleModel }
+                            val rearEligible = !RearSeatComfortPolicy.isModelExcludedFromRearSeats(effectiveCarType)
+                            val rearAvailabilityKnown = status != null || !rearEligible
                             ScheduledAcPageContent(
                                 initialPlan = scheduledAcPlan,
                                 onLoad = onLoadScheduledAc,
                                 temperatureRange = hvacCapability.temperatureMinC..hvacCapability.temperatureMaxC,
                                 fanRange = hvacCapability.effectiveUiFanRange(),
+                                showLeftRearHeating = rearEligible && status?.leftRearSeatHeating != null,
+                                showLeftRearVent = rearEligible && status?.leftRearSeatVentilation != null,
+                                showRightRearHeating = rearEligible && status?.rightRearSeatHeating != null,
+                                showRightRearVent = rearEligible && status?.rightRearSeatVentilation != null,
+                                rearAvailabilityKnown = rearAvailabilityKnown,
                                 onConfirm = { plan ->
                                     onApplyScheduledAc(plan)
                                 },
@@ -1225,7 +1233,7 @@ private fun LoginContent(
                         )
                         Image(
                             painter = painterResource(R.drawable.ic_launcher_foreground),
-                            contentDescription = "零跑智控",
+                            contentDescription = "离谱汽车",
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -1236,7 +1244,7 @@ private fun LoginContent(
 
             // 2. 标题与标语（保留5连击唤起开发者 Token 导入弹窗）
             Text(
-                text = "零跑智控",
+                text = "离谱汽车",
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
@@ -7932,9 +7940,18 @@ private fun QuickVehicleButton(
     val haptic = LocalHapticFeedback.current
     val view = androidx.compose.ui.platform.LocalView.current
     val context = LocalContext.current
+    val latestOnClick by rememberUpdatedState(onClick)
+    val latestOnLongPressConfirm by rememberUpdatedState(onLongPressConfirm)
     val coroutineScope = rememberCoroutineScope()
     var isHolding by remember { mutableStateOf(false) }
     val holdProgress = remember { androidx.compose.animation.core.Animatable(0f) }
+
+    LaunchedEffect(isSensitive, inProgress) {
+        if (!isSensitive || inProgress) {
+            isHolding = false
+            holdProgress.snapTo(0f)
+        }
+    }
 
     val infiniteTransition = rememberInfiniteTransition(label = "inProgressPulse")
     val pulseAlpha by infiniteTransition.animateFloat(
@@ -7983,18 +8000,23 @@ private fun QuickVehicleButton(
                         )
                     )
                     completed = true
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onLongPressConfirm?.invoke()
-                }
-                val up = waitForUpOrCancellation()
-                job.cancel()
-                coroutineScope.launch {
-                    holdProgress.snapTo(0f)
                     isHolding = false
+                    holdProgress.snapTo(0f)
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    latestOnLongPressConfirm?.invoke()
+                }
+                val up = try {
+                    waitForUpOrCancellation()
+                } finally {
+                    job.cancel()
+                    isHolding = false
+                    coroutineScope.launch {
+                        holdProgress.snapTo(0f)
+                    }
                 }
                 if (up != null && !completed) {
                     HapticFeedbackHelper.performMechanicalClick(view, context)
-                    onClick()
+                    latestOnClick()
                 }
             }
         }
@@ -8023,7 +8045,7 @@ private fun QuickVehicleButton(
     ) {
         Box(contentAlignment = Alignment.Center) {
             // 高敏感操作 1.2 秒长按环形外圈蓄力进度光环
-            if (isSensitive && isHolding) {
+            if (isSensitive && !inProgress && isHolding) {
                 val successColor = MaterialTheme.statusGood
                 val chargingColor = MaterialTheme.statusGood
                 Canvas(modifier = Modifier.size(54.dp)) {
@@ -12008,7 +12030,7 @@ fun SeatComfortControlCard(
     vehicleModel: String = ""
 ) {
     val effectiveModel = status?.carType ?: vehicleModel
-    val supportsRearSeats = RearSeatComfortPolicy.supportsRearSeats(effectiveModel)
+    val rearEligible = !RearSeatComfortPolicy.isModelExcludedFromRearSeats(effectiveModel)
 
     // 硬件能力检测（信号存在即具备硬件，不支持项自适应隐藏）
     val hasDriverHeating = status == null || status.driverSeatHeating != null
@@ -12017,11 +12039,11 @@ fun SeatComfortControlCard(
     val hasPassengerVent = status == null || status.passengerSeatVentilation != null
     val hasFrontRow = hasDriverHeating || hasDriverVent || hasPassengerHeating || hasPassengerVent
 
-    val hasLeftRearHeating = supportsRearSeats && status?.leftRearSeatHeating != null
-    val hasLeftRearVent = supportsRearSeats && status?.leftRearSeatVentilation != null
-    val hasRightRearHeating = supportsRearSeats && status?.rightRearSeatHeating != null
-    val hasRightRearVent = supportsRearSeats && status?.rightRearSeatVentilation != null
-    val hasRearRow = supportsRearSeats && (hasLeftRearHeating || hasLeftRearVent || hasRightRearHeating || hasRightRearVent)
+    val hasLeftRearHeating = rearEligible && status?.leftRearSeatHeating != null
+    val hasLeftRearVent = rearEligible && status?.leftRearSeatVentilation != null
+    val hasRightRearHeating = rearEligible && status?.rightRearSeatHeating != null
+    val hasRightRearVent = rearEligible && status?.rightRearSeatVentilation != null
+    val hasRearRow = hasLeftRearHeating || hasLeftRearVent || hasRightRearHeating || hasRightRearVent
 
     val hasSteerHeating = status == null || status.steeringWheelHeating != null || status.steeringWheelHeatingLevel != null
     val hasMirrorHeating = status == null || status.rearviewMirrorHeating != null

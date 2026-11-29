@@ -30,7 +30,7 @@ class ShortcutControlActivity : Activity() {
         val session = store.load()
 
         if (session.oldAuth == null || session.newAuth == null) {
-            Toast.makeText(this, "请先打开零跑智控登录账号", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "请先打开离谱汽车登录账号", Toast.LENGTH_LONG).show()
             val loginIntent = Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }

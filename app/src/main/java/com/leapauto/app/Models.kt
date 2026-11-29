@@ -1178,10 +1178,18 @@ object Commands {
         }
     }
 
-    /** 座椅加热（cmdid=301）：position: left_front / right_front，level: 0..3 */
+    private fun seatPositionLabel(position: String): String = when (position) {
+        "left_front" -> "主驾"
+        "right_front" -> "副驾"
+        "left_rear" -> "二排左"
+        "right_rear" -> "二排右"
+        else -> "座椅"
+    }
+
+    /** 座椅加热（cmdid=301）：position: left_front / right_front / left_rear / right_rear，level: 0..3 */
     fun buildSeatHeating(position: String = "left_front", level: Int): ControlCommand {
         val cleanLevel = level.coerceIn(0, 3)
-        val posLabel = if (position == "left_front") "主驾" else "副驾"
+        val posLabel = seatPositionLabel(position)
         val stateLabel = if (cleanLevel == 0) "关闭" else "${cleanLevel}档"
         return ControlCommand(
             "301",
@@ -1190,10 +1198,10 @@ object Commands {
         )
     }
 
-    /** 座椅通风（cmdid=370）：position: left_front / right_front，level: 0..3 */
+    /** 座椅通风（cmdid=370）：position: left_front / right_front / left_rear / right_rear，level: 0..3 */
     fun buildSeatVentilation(position: String = "left_front", level: Int): ControlCommand {
         val cleanLevel = level.coerceIn(0, 3)
-        val posLabel = if (position == "left_front") "主驾" else "副驾"
+        val posLabel = seatPositionLabel(position)
         val stateLabel = if (cleanLevel == 0) "关闭" else "${cleanLevel}档"
         return ControlCommand(
             "370",
@@ -1785,19 +1793,137 @@ object PostLoginPinSetupPolicy {
     }
 }
 
+enum class RearSeatComfortFeature {
+    HEATING,
+    VENTILATION
+}
+
 object RearSeatComfortPolicy {
     /**
-     * 判定指定车型是否支持第二排独立座椅加热与通风。
-     * 仅具备独立二排座椅特性的车型（如 C16 6座车型）支持；
-     * C11、C10、C01（5座）、T03（4座）等车型硬件不支持，界面自适应隐藏。
+     * 第 1 层：严格解析座椅加热/通风合法档位（0..3）。
+     * 过滤 null、空串、"--" 以及 CAN 占位无效值（如 -1、4、7、15、255）。
      */
-    fun supportsRearSeats(carType: String?): Boolean {
+    fun parseValidSeatLevel(raw: Any?): Int? {
+        if (raw == null || raw == org.json.JSONObject.NULL) return null
+        val parsed = when (raw) {
+            is Number -> raw.toInt().takeIf { raw.toDouble() == it.toDouble() }
+            is String -> raw.trim().toIntOrNull()
+            else -> raw.toString().trim().toIntOrNull()
+        } ?: return null
+        return parsed.takeIf { it in 0..3 }
+    }
+
+    /**
+     * 第 2 层：极窄负向排除名单——仅屏蔽明确不具备二排座椅加热/通风硬件的入门微型车（如 T03），
+     * C11、C16、C10、C01、B10 及后续新车型均放行并交由真实车端遥测信号决定。
+     */
+    fun isModelExcludedFromRearSeats(carType: String?): Boolean {
         val model = carType?.trim().orEmpty()
         if (model.isBlank()) return false
-        return model.contains("C16", ignoreCase = true) ||
-            model.contains("6座") ||
-            model.contains("7座") ||
-            model.contains("6-seat", ignoreCase = true)
+        return model.contains("T03", ignoreCase = true)
+    }
+
+    /**
+     * 车型是否有资格按真实信号展示二排舒适功能（保留兼容命名）。
+     */
+    fun supportsRearSeats(carType: String?): Boolean = !isModelExcludedFromRearSeats(carType)
+
+    /**
+     * 综合第 1~3 层判定单个二排信号的有效档位：
+     * 1. 排除微型车（T03）→ null
+     * 2. 非法或缺失信号（不在 0..3）→ null
+     * 3. 车端已上报活跃档位（1..3）→ 必有硬件，直接返回（并可由调用方自愈清除不支持标记）
+     * 4. 已按 VIN 学习到“车端不支持” → 抑制静态占位 0，返回 null
+     * 5. 否则返回合法档位 0
+     */
+    fun resolveRearSeatLevel(
+        carType: String?,
+        rawSignal: Any?,
+        learnedUnsupported: Boolean
+    ): Int? {
+        if (isModelExcludedFromRearSeats(carType)) return null
+        val level = parseValidSeatLevel(rawSignal) ?: return null
+        if (level in 1..3) return level
+        if (learnedUnsupported) return null
+        return level
+    }
+
+    /** 识别命令对应的二排舒适能力类别（加热与通风独立追踪，兼容仅配二排加热的车型，同时兼容命令键与中文标签）。 */
+    fun featureForCommand(commandName: String?): RearSeatComfortFeature? = when {
+        commandName.isNullOrBlank() -> null
+        commandName.startsWith("leftRearSeatHeating") ||
+            commandName.startsWith("rightRearSeatHeating") ||
+            commandName.contains("二排左加热") ||
+            commandName.contains("二排右加热") ->
+            RearSeatComfortFeature.HEATING
+        commandName.startsWith("leftRearSeatVentilation") ||
+            commandName.startsWith("rightRearSeatVentilation") ||
+            commandName.contains("二排左通风") ||
+            commandName.contains("二排右通风") ->
+            RearSeatComfortFeature.VENTILATION
+        else -> null
+    }
+
+    private val httpServerErrorRegex = Regex("\\bHTTP\\s*50[0234]\\b", RegexOption.IGNORE_CASE)
+
+    /**
+     * 第 3 层：识别服务端明确返回的“不支持/未配备该功能”错误。
+     * 严格排除密码、鉴权、共享/子账号权限、行车/挡位/电量/休眠/OTA 等临时或状态限制，避免误杀正常车辆；
+     * 仅排除明确的 HTTP 5xx 网关错误，避免误排业务错误码中含 500 等数字的真实不支持提示。
+     */
+    fun isUnsupportedControlError(errorMessage: String?): Boolean {
+        val msg = errorMessage?.trim().orEmpty()
+        if (msg.isEmpty()) return false
+        if (msg.contains("密码") ||
+            msg.contains("token", ignoreCase = true) ||
+            msg.contains("鉴权") ||
+            msg.contains("登录") ||
+            msg.contains("超时") ||
+            msg.contains("timeout", ignoreCase = true) ||
+            msg.contains("网络") ||
+            msg.contains("连接") ||
+            msg.contains("繁忙") ||
+            msg.contains("共享") ||
+            msg.contains("子账号") ||
+            msg.contains("权限") ||
+            msg.contains("行车") ||
+            msg.contains("行驶") ||
+            msg.contains("挡位") ||
+            msg.contains("电量") ||
+            msg.contains("休眠") ||
+            msg.contains("升级") ||
+            msg.contains("OTA", ignoreCase = true) ||
+            msg.contains("离线") ||
+            httpServerErrorRegex.containsMatchIn(msg)
+        ) {
+            return false
+        }
+        return msg.contains("不支持") ||
+            msg.contains("未配备") ||
+            msg.contains("未配置") ||
+            msg.contains("无此功能") ||
+            msg.contains("无该功能") ||
+            msg.contains("not support", ignoreCase = true) ||
+            msg.contains("unsupported", ignoreCase = true)
+    }
+
+    /** 按车型排除与已学习的不支持能力清洗定时空调计划中的无效二排联动项。 */
+    fun sanitizeScheduledPlan(
+        plan: ScheduledAcPlan,
+        carType: String?,
+        heatingUnsupported: Boolean,
+        ventilationUnsupported: Boolean
+    ): ScheduledAcPlan {
+        val excluded = isModelExcludedFromRearSeats(carType)
+        val allowHeating = !excluded && !heatingUnsupported
+        val allowVent = !excluded && !ventilationUnsupported
+        if (allowHeating && allowVent) return plan
+        return plan.copy(
+            leftRearHeating = allowHeating && plan.leftRearHeating,
+            rightRearHeating = allowHeating && plan.rightRearHeating,
+            leftRearVent = allowVent && plan.leftRearVent,
+            rightRearVent = allowVent && plan.rightRearVent
+        )
     }
 }
 

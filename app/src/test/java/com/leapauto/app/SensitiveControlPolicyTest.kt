@@ -61,4 +61,33 @@ class SensitiveControlPolicyTest {
         assertTrue(screenSource.contains("showUpperToast("))
         assertTrue(screenSource.contains("toast.setGravity(android.view.Gravity.CENTER, 0, -220)"))
     }
+
+    @Test
+    fun `sensitive hold ring resets on completion gesture cancellation and state transitions`() {
+        val workingDirectory = requireNotNull(System.getProperty("user.dir"))
+        val projectDir = generateSequence(File(workingDirectory)) { it.parentFile }
+            .first { File(it, "app").isDirectory }
+        val quickButton = File(projectDir, "app/src/main/java/com/leapauto/app/ui/LeapAutoScreen.kt")
+            .readText()
+            .substringAfter("private fun QuickVehicleButton(")
+            .substringBefore("private fun showUpperToast")
+
+        assertTrue(
+            "Sensitive hold state must reset when leaving sensitive mode or entering inProgress",
+            quickButton.contains("LaunchedEffect(isSensitive, inProgress)")
+        )
+        assertTrue(
+            "Gesture wait must clean up hold state inside try/finally even on coroutine cancellation",
+            quickButton.contains("waitForUpOrCancellation()") && quickButton.contains("} finally {")
+        )
+        assertTrue(
+            "Hold ring must not render while command is inProgress",
+            quickButton.contains("if (isSensitive && !inProgress && isHolding)")
+        )
+        assertTrue(
+            "pointerInput must invoke latest callbacks via rememberUpdatedState",
+            quickButton.contains("rememberUpdatedState(onLongPressConfirm)") &&
+                quickButton.contains("rememberUpdatedState(onClick)")
+        )
+    }
 }

@@ -660,13 +660,16 @@ private fun TripRecordCard(
     val startTimeStr = remember(record.startTimeEpochMs) { timeFormat.format(Date(record.startTimeEpochMs)) }
     val endTimeStr = remember(record.endTimeEpochMs) { timeFormat.format(Date(record.endTimeEpochMs)) }
 
-    // 计算本次出行历时（若时间跨度大于4小时且行驶小于50km，多为隔夜驻车未常驻对账，自动降级为到达时间）
+    // 计算本次出行历时；若未捕获精确出发时刻或时间跨度明显混入长时间驻车（含已落盘的历史记录），
+    // 诚实降级为“到达时间”并隐藏失真的历时/均速胶囊
     val durationMinutes = remember(record.startTimeEpochMs, record.endTimeEpochMs) {
         val diff = (record.endTimeEpochMs - record.startTimeEpochMs).coerceAtLeast(0L)
         (diff / 60000L).toInt()
     }
-    val isOvernightSpan = durationMinutes > 240 && (durationMinutes > 0 && (record.distanceKm / (durationMinutes / 60.0)) < 15.0)
-    val showDuration = !isOvernightSpan && durationMinutes > 0
+    val degradeToArrivalOnly = remember(record.startTimeEpochMs, record.endTimeEpochMs, record.distanceKm, record.startTimeReliable) {
+        record.shouldDegradeToArrivalOnly()
+    }
+    val showDuration = !degradeToArrivalOnly && durationMinutes > 0
     val durationText = when {
         durationMinutes <= 0 -> "<1分钟"
         durationMinutes < 60 -> "${durationMinutes}分钟"
@@ -679,7 +682,7 @@ private fun TripRecordCard(
             (record.distanceKm / hours).roundToInt()
         } else 0
     }
-    val timeDisplayStr = if (isOvernightSpan) {
+    val timeDisplayStr = if (degradeToArrivalOnly) {
         "$dateStr · $endTimeStr 到达"
     } else {
         "$dateStr · $startTimeStr ➔ $endTimeStr"

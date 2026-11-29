@@ -108,6 +108,90 @@ class WidgetStatusMapperTest {
     }
 
     @Test
+    fun `scheduled waiting displays user start time and falls back when missing or malformed`() {
+        // 1. Canonical HH:mm and normalized H:mm / HH:mm:ss formats (no space between time and text)
+        assertEquals(
+            "23:00开始充电",
+            WidgetStatusMapper.presentation(4, "0分钟", null, 60, scheduledChargeStart = "23:00").label
+        )
+        assertEquals(
+            "09:05开始充电",
+            WidgetStatusMapper.presentation(4, "0分钟", null, 60, scheduledChargeStart = " 9:05 ").label
+        )
+        assertEquals(
+            "00:30开始充电",
+            WidgetStatusMapper.presentation(4, "0分钟", null, 60, scheduledChargeStart = "00:30:00").label
+        )
+        assertFalse(
+            WidgetStatusMapper.presentation(4, "0分钟", null, 60, scheduledChargeStart = "23:00").showChargingIcon
+        )
+
+        // 2. Telemetry chargeScheduleStart takes precedence over cached scheduledChargeStart
+        assertEquals(
+            "22:30开始充电",
+            WidgetStatusMapper.presentation(
+                status = JSONObject()
+                    .put("chargeState", 4)
+                    .put("soc", 60)
+                    .put("chargeScheduleStart", "22:30"),
+                carType = "C16",
+                scheduledChargeStart = "23:00"
+            ).label
+        )
+
+        // 3. Blank/malformed telemetry chargeScheduleStart falls back to cached scheduledChargeStart
+        for (rawTelemetry in listOf("", "null", "--", "25:00")) {
+            assertEquals(
+                "01:15开始充电",
+                WidgetStatusMapper.presentation(
+                    status = JSONObject()
+                        .put("chargeState", 4)
+                        .put("soc", 60)
+                        .put("chargeScheduleStart", rawTelemetry),
+                    carType = "C16",
+                    scheduledChargeStart = "01:15"
+                ).label
+            )
+        }
+
+        // 4. Missing or invalid time falls back to "预约充电等待"
+        for (invalid in listOf(null, "", "   ", "null", "invalid", "24:00", "23:60", "23:5", "23:00:60")) {
+            assertEquals(
+                "预约充电等待",
+                WidgetStatusMapper.presentation(4, "0分钟", null, 60, scheduledChargeStart = invalid).label
+            )
+        }
+
+        // 5. Non-scheduled states are unaffected by scheduledChargeStart
+        assertEquals(
+            "剩余45分钟",
+            WidgetStatusMapper.presentation(1, "45分钟", null, 60, scheduledChargeStart = "23:00").label
+        )
+        assertEquals(
+            "已充满",
+            WidgetStatusMapper.presentation(2, "0分钟", null, 100, scheduledChargeStart = "23:00").label
+        )
+        assertEquals(
+            "车窗未关闭",
+            WidgetStatusMapper.presentation(0, "0分钟", "车窗未关闭", 60, scheduledChargeStart = "23:00").label
+        )
+        assertEquals(
+            "行驶中...",
+            WidgetStatusMapper.presentation(4, "0分钟", "行驶中...", 60, scheduledChargeStart = "23:00").label
+        )
+
+        // 6. Scheduled waiting status uses energy green on the 4x2 widget
+        assertEquals(R.color.energy_green, ControlWidget.widgetStatusColorResource("23:00开始充电"))
+        assertEquals(R.color.energy_green, ControlWidget.widgetStatusColorResource("预约充电等待"))
+        assertEquals(R.color.energy_green, ControlWidget.widgetStatusColorResource("剩余45分钟 · 7.0 kW"))
+        assertEquals(R.color.energy_green, ControlWidget.widgetStatusColorResource("充电中"))
+        assertEquals(R.color.energy_green, ControlWidget.widgetStatusColorResource("充电完成"))
+        assertEquals(R.color.driving_cyan, ControlWidget.widgetStatusColorResource("行驶中..."))
+        assertEquals(R.color.alert_red, ControlWidget.widgetStatusColorResource("车窗未关闭"))
+        assertEquals(R.color.widget_on_surface_variant, ControlWidget.widgetStatusColorResource("充电故障"))
+    }
+
+    @Test
     fun `schedule fault and driving priority remain and idle does not imply stopped`() {
         assertEquals("预约充电等待", WidgetStatusMapper.presentation(4, "0分钟", null, 100).label)
         assertEquals("充电故障", WidgetStatusMapper.presentation(3, "已充满", null, 100).label)

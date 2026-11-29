@@ -53,8 +53,7 @@ class TripRecordStore(context: Context) {
         val records = loadRecords(vin).toMutableList()
         if (records.isNotEmpty()) {
             val first = records[0]
-            val isRecent = System.currentTimeMillis() - first.endTimeEpochMs < 30 * 60 * 1000L
-            if (isRecent) {
+            if (shouldBackfillEndLocation(first, cp, System.currentTimeMillis())) {
                 records[0] = first.copy(endLocation = location)
                 saveRecords(vin, records)
             }
@@ -184,6 +183,27 @@ class TripRecordStore(context: Context) {
 
     companion object {
         const val DEFAULT_FUEL_PRICE = 8.35 // 2026年11月全国 92号汽油最新均价 8.35 元/L
+        internal const val MISSING_END_LOCATION_BACKFILL_WINDOW_MS = 12 * 60 * 60 * 1000L
+
+        /**
+         * 判断是否应当用当前解析到的驻车地名回填最近一条行程的终点：
+         * 1. 车辆处于行驶中时禁止回填，避免污染已完成的历史行程；
+         * 2. 仅当最近一条行程终点缺失（null/空白）、停车后未再发生明显位移（< 0.2km）且在 12 小时内时补齐；
+         * 3. 若该行程已有有效终点，则保留原终点不再覆盖。
+         */
+        internal fun shouldBackfillEndLocation(
+            latestRecord: TripRecord,
+            checkpoint: TripCheckpoint?,
+            nowEpochMs: Long
+        ): Boolean {
+            if (checkpoint?.isDriving == true) return false
+            if (!latestRecord.endLocation.isNullOrBlank()) return false
+            val ageMs = nowEpochMs - latestRecord.endTimeEpochMs
+            if (ageMs < 0L || ageMs >= MISSING_END_LOCATION_BACKFILL_WINDOW_MS) return false
+            val mileageUnchanged = checkpoint == null ||
+                kotlin.math.abs(checkpoint.mileage - latestRecord.endMileage) < 0.2
+            return mileageUnchanged
+        }
 
         fun computeSummary(records: List<TripRecord>): TripSummary {
             val drivingTrips = records.filter { it.type == TripType.DRIVING }
