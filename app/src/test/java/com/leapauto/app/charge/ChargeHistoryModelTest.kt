@@ -202,4 +202,59 @@ class ChargeHistoryModelTest {
         assertFalse(emptyDetail.isFastCharge)
         assertEquals("1 min", emptyDetail.durationFormatted)
     }
+
+    @Test
+    fun `histogram scroll policy brings latest month charge day into view across all screen densities`() {
+        // 复现 600dpi (density = 3.75) 高分屏与 2.0/3.0 常规屏下，11月共30天选中29日(index=28)的场景
+        for (density in listOf(2.0f, 3.0f, 3.75f)) {
+            val itemWidthPx = 28f * density
+            val spacingPx = 4f * density
+            val viewportWidthPx = 320f * density
+            val targetIdx = 28 // 29日
+
+            val scrollPx = ChargeHistogramScrollPolicy.computeTargetScrollPx(
+                targetIndex = targetIdx,
+                itemCount = 30,
+                itemWidthPx = itemWidthPx,
+                spacingPx = spacingPx,
+                viewportWidthPx = viewportWidthPx
+            )
+            assertTrue("density=$density 必须返回有效滚动偏移", scrollPx != null)
+            val itemLeft = targetIdx * (itemWidthPx + spacingPx)
+            val itemRight = itemLeft + itemWidthPx
+            assertTrue(
+                "density=$density 下 29日柱条左边缘应在可视窗口内 (scroll=$scrollPx, itemLeft=$itemLeft)",
+                itemLeft >= scrollPx!!
+            )
+            assertTrue(
+                "density=$density 下 29日柱条右边缘应在可视窗口内 (scroll=$scrollPx, end=${scrollPx + viewportWidthPx}, itemRight=$itemRight)",
+                itemRight <= scrollPx + viewportWidthPx
+            )
+
+            // 当 29日已经处于视口内时，再次点击不触发多余跳转
+            val noJump = ChargeHistogramScrollPolicy.computeTargetScrollPx(
+                targetIndex = targetIdx,
+                itemCount = 30,
+                itemWidthPx = itemWidthPx,
+                spacingPx = spacingPx,
+                viewportWidthPx = viewportWidthPx,
+                currentScrollPx = scrollPx
+            )
+            assertEquals("已可见柱条不应触发多余滚动", null, noJump)
+        }
+
+        // 月中（15日，index=14）居中显示；月初（1日，index=0）停留在 0
+        val density = 3.75f
+        val itemW = 28f * density
+        val space = 4f * density
+        val viewport = 320f * density
+        val day15Scroll = ChargeHistogramScrollPolicy.computeTargetScrollPx(14, 30, itemW, space, viewport)!!
+        val day15Center = 14 * (itemW + space) + itemW / 2f
+        assertTrue(
+            "15日应尽量居中于视口",
+            kotlin.math.abs((day15Scroll + viewport / 2f) - day15Center) <= 1.5f
+        )
+        assertEquals(0, ChargeHistogramScrollPolicy.computeTargetScrollPx(0, 30, itemW, space, viewport))
+        assertEquals(null, ChargeHistogramScrollPolicy.computeTargetScrollPx(-1, 30, itemW, space, viewport))
+    }
 }

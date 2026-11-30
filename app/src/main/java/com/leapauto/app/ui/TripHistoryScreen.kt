@@ -34,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -57,6 +58,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.leapauto.app.R
+import com.leapauto.app.trip.TripHistoryGrouping
 import com.leapauto.app.trip.TripRecord
 import com.leapauto.app.trip.TripRecordStore
 import com.leapauto.app.trip.TripType
@@ -114,27 +116,27 @@ fun TripHistoryScreen(
     val isDark = LocalAppDarkTheme.current
     val summary = remember(records) { TripRecordStore.computeSummary(records) }
 
-    val monthFormat = remember { SimpleDateFormat("yyyy年MM月", Locale.getDefault()) }
-    val currentYear = remember { SimpleDateFormat("yyyy年", Locale.getDefault()).format(Date()) }
-    val currentMonthKey = remember { SimpleDateFormat("yyyy年MM月", Locale.getDefault()).format(Date()) }
-
-    val groupedRecords = remember(records) {
-        val map = linkedMapOf<String, MutableList<TripRecord>>()
-        records.forEach { record ->
-            val key = monthFormat.format(Date(record.endTimeEpochMs))
-            map.getOrPut(key) { mutableListOf() }.add(record)
-        }
-        map
+    val referenceNowMs = remember(vin) { System.currentTimeMillis() }
+    val monthGroups = remember(records, referenceNowMs) {
+        TripHistoryGrouping.groupByMonthAndDay(records, referenceNowMs)
     }
 
-    var expandedMonths by remember(records) {
-        val firstKey = groupedRecords.keys.firstOrNull()
-        val defaultOpen = when {
-            groupedRecords.containsKey(currentMonthKey) -> setOf(currentMonthKey)
-            firstKey != null -> setOf(firstKey)
-            else -> emptySet()
+    var expandedMonths by remember(vin) {
+        mutableStateOf(TripHistoryGrouping.defaultExpandedMonths(monthGroups, referenceNowMs))
+    }
+    var expandedDays by remember(vin) {
+        mutableStateOf(TripHistoryGrouping.defaultExpandedDays(monthGroups, referenceNowMs))
+    }
+    var initializedExpansion by remember(vin) { mutableStateOf(monthGroups.isNotEmpty()) }
+
+    LaunchedEffect(monthGroups) {
+        if (monthGroups.isEmpty()) return@LaunchedEffect
+        if (!initializedExpansion) {
+            val nowMs = System.currentTimeMillis()
+            expandedMonths = TripHistoryGrouping.defaultExpandedMonths(monthGroups, nowMs)
+            expandedDays = TripHistoryGrouping.defaultExpandedDays(monthGroups, nowMs)
+            initializedExpansion = true
         }
-        mutableStateOf(defaultOpen)
     }
 
     Surface(
@@ -336,15 +338,9 @@ fun TripHistoryScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(bottom = 16.dp)
                 ) {
-                    groupedRecords.forEach { (monthKey, monthTrips) ->
+                    monthGroups.forEach { monthGroup ->
+                        val monthKey = monthGroup.monthKey
                         val isExpanded = expandedMonths.contains(monthKey)
-                        val monthTitle = if (monthKey.startsWith(currentYear)) {
-                            monthKey.substringAfter("年")
-                        } else {
-                            monthKey
-                        }
-                        val monthDistance = monthTrips.sumOf { it.distanceKm }
-                        val monthCost = monthTrips.sumOf { it.estimatedCostYuan }
 
                         // 月度可折叠小计标头
                         item(key = "header_$monthKey") {
@@ -381,7 +377,7 @@ fun TripHistoryScreen(
                                             .graphicsLayer { rotationZ = caretRotation }
                                     )
                                     Text(
-                                        text = monthTitle,
+                                        text = monthGroup.title,
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.onSurface
@@ -391,7 +387,7 @@ fun TripHistoryScreen(
                                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
                                     ) {
                                         Text(
-                                            text = "共${monthTrips.size}笔",
+                                            text = "共${monthGroup.tripCount}笔",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -404,7 +400,7 @@ fun TripHistoryScreen(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Text(
-                                        text = "${monthDistance.toInt()}km",
+                                        text = "${monthGroup.totalDistanceKm.toInt()}km",
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.statusGood
@@ -415,7 +411,7 @@ fun TripHistoryScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     Text(
-                                        text = "¥${"%.2f".format(monthCost)}",
+                                        text = "¥${"%.2f".format(monthGroup.totalCostYuan)}",
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.statusWarn
@@ -425,12 +421,105 @@ fun TripHistoryScreen(
                         }
 
                         if (isExpanded) {
-                            items(monthTrips, key = { it.id }) { record ->
-                                TripRecordCard(
-                                    record = record,
-                                    pricePerKwh = pricePerKwh,
-                                    onDelete = { recordToDelete = record }
-                                )
+                            monthGroup.days.forEach { dayGroup ->
+                                val dayKey = dayGroup.dayKey
+                                val isDayExpanded = expandedDays.contains(dayKey)
+
+                                // 每日可折叠分组条（默认收纳，仅当天默认展开）
+                                item(key = "day_header_$dayKey") {
+                                    val dayCaretRotation by animateFloatAsState(
+                                        targetValue = if (isDayExpanded) 90f else 0f,
+                                        label = "day_caret_$dayKey"
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 6.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(MaterialTheme.glassInsetSurface)
+                                            .border(
+                                                width = 0.6.dp,
+                                                color = MaterialTheme.colorScheme.outlineVariant.copy(
+                                                    alpha = if (isDark) 0.25f else 0.35f
+                                                ),
+                                                shape = RoundedCornerShape(10.dp)
+                                            )
+                                            .clickable {
+                                                expandedDays = if (isDayExpanded) {
+                                                    expandedDays - dayKey
+                                                } else {
+                                                    expandedDays + dayKey
+                                                }
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_phosphor_caret_right),
+                                                contentDescription = if (isDayExpanded) "收起" else "展开",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier
+                                                    .size(11.dp)
+                                                    .graphicsLayer { rotationZ = dayCaretRotation }
+                                            )
+                                            Text(
+                                                text = dayGroup.label,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Surface(
+                                                shape = RoundedCornerShape(percent = 50),
+                                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+                                            ) {
+                                                Text(
+                                                    text = "共${dayGroup.trips.size}笔",
+                                                    fontSize = 10.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
+
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Text(
+                                                text = String.format(Locale.US, "%.1fkm", dayGroup.totalDistanceKm),
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.statusGood
+                                            )
+                                            Text(
+                                                text = "·",
+                                                fontSize = 11.5.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            Text(
+                                                text = String.format(Locale.US, "¥%.2f", dayGroup.totalCostYuan),
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.statusWarn
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (isDayExpanded) {
+                                    items(dayGroup.trips, key = { it.id }) { record ->
+                                        TripRecordCard(
+                                            record = record,
+                                            pricePerKwh = pricePerKwh,
+                                            onDelete = { recordToDelete = record }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

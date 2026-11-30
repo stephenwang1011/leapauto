@@ -446,13 +446,63 @@ class CompactWidgetSpecTest {
     }
 
     @Test
-    fun `transparent microcrystal mode switches unit and updated time to black high contrast in light mode`() {
+    fun `original theme transparent microcrystal elevates unit and updated time to high contrast across all transparent opacities`() {
         val projectDir = projectDirectory()
         val controlWidget = File(projectDir, "app/src/main/java/com/leapauto/app/ControlWidget.kt").readText()
 
         assertTrue(controlWidget.contains("fun isTransparentMicrocrystal(context: Context): Boolean"))
-        assertTrue(controlWidget.contains("bgStyle == SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL && opacity == 25"))
         assertTrue(controlWidget.contains("R.color.widget_on_surface_high_contrast"))
+
+        // 层峦叠嶂（无实景底图）+ 经典微晶 + 任意透明档位（75/50/25）均启用高对比度（深色纯白 #FFFFFF / 浅色纯黑 #000000）
+        for (opacity in listOf(75, 50, 25)) {
+            assertTrue(
+                "opacity=$opacity should activate transparent microcrystal contrast",
+                ControlWidget.isOriginalThemeTransparentMicrocrystal(
+                    hasThemeBackground = false,
+                    bgStyle = SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL,
+                    opacity = opacity
+                )
+            )
+            assertEquals(
+                R.color.widget_on_surface_high_contrast,
+                ControlWidget.secondaryTextColorResource(
+                    hasThemeBackground = false,
+                    bgStyle = SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL,
+                    opacity = opacity
+                )
+            )
+        }
+
+        // 100% 不透明、官方山河底板或实景主题皮肤下保持原有次级文字色
+        assertFalse(
+            ControlWidget.isOriginalThemeTransparentMicrocrystal(
+                hasThemeBackground = false,
+                bgStyle = SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL,
+                opacity = 100
+            )
+        )
+        assertFalse(
+            ControlWidget.isOriginalThemeTransparentMicrocrystal(
+                hasThemeBackground = false,
+                bgStyle = SessionStore.WIDGET_BG_STYLE_LANDSCAPE,
+                opacity = 25
+            )
+        )
+        assertFalse(
+            ControlWidget.isOriginalThemeTransparentMicrocrystal(
+                hasThemeBackground = true,
+                bgStyle = SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL,
+                opacity = 25
+            )
+        )
+        assertEquals(
+            R.color.widget_on_surface_variant,
+            ControlWidget.secondaryTextColorResource(
+                hasThemeBackground = true,
+                bgStyle = SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL,
+                opacity = 25
+            )
+        )
     }
 
     @Test

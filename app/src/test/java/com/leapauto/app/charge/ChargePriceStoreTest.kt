@@ -66,4 +66,85 @@ class ChargePriceStoreTest {
         assertEquals(0.60, item.pricePerKwh ?: 0.0, 0.001)
         assertEquals(32.56, item.costYuan ?: 0.0, 0.001)
     }
+
+    @Test
+    fun `slow price defaults to settings home price and per-record custom edit always takes precedence`() {
+        // 1. 充电记录未单独设置慢充默认单价时，默认取设置中的家充单价（如 0.43）
+        assertEquals(
+            0.43,
+            ChargePriceStore.resolveEffectiveSlowPrice(savedSlowPrice = null, settingsHomePrice = 0.43),
+            0.001
+        )
+        // 2. 充电记录中已设置慢充默认单价（双向同步后的最新值）时，以该值为准
+        assertEquals(
+            0.48,
+            ChargePriceStore.resolveEffectiveSlowPrice(savedSlowPrice = 0.48, settingsHomePrice = 0.43),
+            0.001
+        )
+        // 3. 单笔慢充记录在充电记录中单独修改过单价（如 0.35）时，永远以该次修改为主，不受设置家充单价变动影响
+        assertEquals(
+            0.35,
+            ChargePriceStore.resolveEffectivePrice(
+                customPrice = 0.35,
+                isFastCharge = false,
+                defaultFastPrice = 1.50,
+                savedSlowPrice = 0.50,
+                settingsHomePrice = 0.50
+            ),
+            0.001
+        )
+        // 4. 未单独修改过的慢充记录，默认取设置中的家充单价
+        assertEquals(
+            0.43,
+            ChargePriceStore.resolveEffectivePrice(
+                customPrice = null,
+                isFastCharge = false,
+                defaultFastPrice = 1.50,
+                savedSlowPrice = null,
+                settingsHomePrice = 0.43
+            ),
+            0.001
+        )
+        // 5. 快充单价独立使用充电记录中的快充默认单价，不受家充单价影响；单笔自定义仍优先
+        assertEquals(
+            1.65,
+            ChargePriceStore.resolveEffectivePrice(
+                customPrice = null,
+                isFastCharge = true,
+                defaultFastPrice = 1.65,
+                savedSlowPrice = 0.43,
+                settingsHomePrice = 0.43
+            ),
+            0.001
+        )
+        assertEquals(
+            1.28,
+            ChargePriceStore.resolveEffectivePrice(
+                customPrice = 1.28,
+                isFastCharge = true,
+                defaultFastPrice = 1.65,
+                savedSlowPrice = 0.43,
+                settingsHomePrice = 0.43
+            ),
+            0.001
+        )
+    }
+
+    @Test
+    fun `bidirectional sync between settings home price and charge history slow price guards recursion`() {
+        val workingDirectory = requireNotNull(System.getProperty("user.dir"))
+        val projectDir = generateSequence(java.io.File(workingDirectory)) { it.parentFile }
+            .first { java.io.File(it, "app").isDirectory }
+        val tripStoreSrc = java.io.File(projectDir, "app/src/main/java/com/leapauto/app/trip/TripRecordStore.kt").readText()
+        val chargeStoreSrc = java.io.File(projectDir, "app/src/main/java/com/leapauto/app/charge/ChargePriceStore.kt").readText()
+
+        org.junit.Assert.assertTrue(
+            "TripRecordStore.saveElectricityPrice must sync slow default with syncHomePrice=false",
+            tripStoreSrc.contains("saveDefaultSlowPrice(rounded.toDouble(), syncHomePrice = false)")
+        )
+        org.junit.Assert.assertTrue(
+            "ChargePriceStore.saveDefaultSlowPrice must sync settings home price with syncSlowChargeDefault=false",
+            chargeStoreSrc.contains("saveElectricityPrice(rounded, syncSlowChargeDefault = false)")
+        )
+    }
 }

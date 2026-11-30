@@ -80,9 +80,11 @@ class WidgetRangeProgressSpecTest {
         val statusText = (0 until textViews.length).map { textViews.item(it) as org.w3c.dom.Element }
             .single { it.getAttribute("android:id") == "@+id/txtWGeneralStatus" }
 
-        assertEquals("19dp", statusContainer.getAttribute("android:layout_height"))
-        assertEquals("6dp", statusContainer.getAttribute("android:paddingStart"))
-        assertEquals("6dp", statusContainer.getAttribute("android:paddingEnd"))
+        assertEquals("wrap_content", statusContainer.getAttribute("android:layout_height"))
+        assertEquals("4dp", statusContainer.getAttribute("android:paddingStart"))
+        assertEquals("4dp", statusContainer.getAttribute("android:paddingEnd"))
+        assertEquals("1.5dp", statusContainer.getAttribute("android:paddingTop"))
+        assertEquals("1.5dp", statusContainer.getAttribute("android:paddingBottom"))
         assertEquals("@drawable/widget_status_pill_dark", statusContainer.getAttribute("android:background"))
         assertEquals("11sp", statusText.getAttribute("android:textSize"))
         assertEquals("end", statusText.getAttribute("android:ellipsize"))
@@ -104,8 +106,10 @@ class WidgetRangeProgressSpecTest {
             val pill = File(projectDir, "app/src/main/res/drawable/$fileName").readText()
             assertTrue("$fileName must have 999dp pill corners", pill.contains("android:radius=\"999dp\""))
             assertTrue("$fileName must have 0.5dp crystal border", pill.contains("android:width=\"0.5dp\""))
-            assertTrue("$fileName must embed 6dp left padding", pill.contains("android:left=\"6dp\""))
-            assertTrue("$fileName must embed 6dp right padding", pill.contains("android:right=\"6dp\""))
+            assertTrue("$fileName must embed 4dp left padding", pill.contains("android:left=\"4dp\""))
+            assertTrue("$fileName must embed 4dp right padding", pill.contains("android:right=\"4dp\""))
+            assertTrue("$fileName must embed 1.5dp top padding", pill.contains("android:top=\"1.5dp\""))
+            assertTrue("$fileName must embed 1.5dp bottom padding", pill.contains("android:bottom=\"1.5dp\""))
         }
 
         // Theme-specific real-scene backgrounds pick matching temperature/alpha pills

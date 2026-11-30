@@ -229,3 +229,43 @@ data class ChargeDetailItem(
         }
     }
 }
+
+/**
+ * 充电记录横向柱状图滚动定位策略（纯函数，按真实 DPI 与视口宽度计算像素偏移）。
+ */
+object ChargeHistogramScrollPolicy {
+    /**
+     * 计算将目标柱条滚动至可视区域中心所需的水平像素偏移；
+     * 若 [currentScrollPx] != null 且目标柱条已完整处于当前视口内，返回 null（避免点击可见柱子时界面乱跳）。
+     */
+    fun computeTargetScrollPx(
+        targetIndex: Int,
+        itemCount: Int,
+        itemWidthPx: Float,
+        spacingPx: Float,
+        viewportWidthPx: Float,
+        currentScrollPx: Int? = null,
+        maxScrollPxOverride: Int? = null
+    ): Int? {
+        if (itemCount <= 0 || targetIndex !in 0 until itemCount || viewportWidthPx <= 0f || itemWidthPx <= 0f) {
+            return null
+        }
+        val stridePx = itemWidthPx + spacingPx
+        val contentWidthPx = itemCount * itemWidthPx + (itemCount - 1).coerceAtLeast(0) * spacingPx
+        val computedMaxScroll = (contentWidthPx - viewportWidthPx).coerceAtLeast(0f)
+        val maxScrollPx = maxScrollPxOverride?.toFloat()?.coerceAtLeast(0f) ?: computedMaxScroll
+
+        val itemLeftPx = targetIndex * stridePx
+        val itemRightPx = itemLeftPx + itemWidthPx
+        if (currentScrollPx != null) {
+            val visibleStart = currentScrollPx.toFloat()
+            val visibleEnd = visibleStart + viewportWidthPx
+            if (itemLeftPx >= visibleStart && itemRightPx <= visibleEnd) {
+                return null
+            }
+        }
+
+        val itemCenterPx = itemLeftPx + itemWidthPx / 2f
+        return Math.round((itemCenterPx - viewportWidthPx / 2f).coerceIn(0f, maxScrollPx))
+    }
+}

@@ -11,8 +11,8 @@
         android:width="0.5dp"
         android:color="#33FFFFFF" />
     <padding
-        android:bottom="0dp"
-        android:left="6dp"
-        android:right="6dp"
-        android:top="0dp" />
+        android:bottom="1.5dp"
+        android:left="4dp"
+        android:right="4dp"
+        android:top="1.5dp" />
 </shape>

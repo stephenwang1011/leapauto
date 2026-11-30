@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -1048,7 +1049,7 @@ fun ChargeHistoryScreen(
                                 editSlowPriceInput = cleaned
                             }
                         },
-                        label = { Text("慢充默认单价 (交流)") },
+                        label = { Text("慢充默认单价 (家充)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
                         trailingIcon = { Text("元/kWh", style = MaterialTheme.typography.labelSmall) },
@@ -1214,13 +1215,35 @@ private fun ChargeHistogram(
             if (isScrollable) {
                 // 月视图：横向平滑滚动，每根柱槽 28dp 充足宽度，彻底杜绝两位数换行
                 val scrollState = rememberScrollState()
+                val density = LocalDensity.current
+                val viewportWidthPx = with(density) { maxWidth.toPx() }
+                val itemWidthPx = with(density) { 28.dp.toPx() }
+                val spacingPx = with(density) { 4.dp.toPx() }
+                var lastAutoScrolledPoints by remember { mutableStateOf<List<ChargeStatisticPoint>?>(null) }
 
-                // 进入时自动滚动至最新有数据的位置或当前选中的柱子
-                LaunchedEffect(points, selectedIndex) {
-                    val targetIdx = if (selectedIndex >= 0) selectedIndex else points.indexOfLast { it.energyKwh > 0 }
-                    if (targetIdx > 4) {
-                        scrollState.scrollTo((targetIdx * 30 * 2).coerceAtLeast(0))
+                // 首次进入 / 切换月份 / 选中柱条位于视口外时，待布局完成测量后按真实 DPI 精准滚至目标柱条
+                LaunchedEffect(points, selectedIndex, viewportWidthPx, scrollState.maxValue != Int.MAX_VALUE) {
+                    if (scrollState.maxValue == Int.MAX_VALUE) return@LaunchedEffect
+                    val targetIdx = if (selectedIndex in points.indices) {
+                        selectedIndex
+                    } else {
+                        points.indexOfLast { it.energyKwh > 0 }
                     }
+                    if (targetIdx !in points.indices) return@LaunchedEffect
+                    val isNewDataset = lastAutoScrolledPoints != points
+                    val targetScrollPx = com.leapauto.app.charge.ChargeHistogramScrollPolicy.computeTargetScrollPx(
+                        targetIndex = targetIdx,
+                        itemCount = points.size,
+                        itemWidthPx = itemWidthPx,
+                        spacingPx = spacingPx,
+                        viewportWidthPx = viewportWidthPx,
+                        currentScrollPx = if (isNewDataset) null else scrollState.value,
+                        maxScrollPxOverride = scrollState.maxValue
+                    )
+                    if (targetScrollPx != null) {
+                        scrollState.scrollTo(targetScrollPx)
+                    }
+                    lastAutoScrolledPoints = points
                 }
 
                 Row(

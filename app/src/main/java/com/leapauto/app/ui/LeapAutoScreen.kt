@@ -113,6 +113,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import android.graphics.Bitmap
 import com.leapauto.app.ChassisParkingPhoto
@@ -3137,6 +3138,19 @@ private fun TripLogConfigCard(
     var fuelPrice by remember {
         mutableDoubleStateOf(store.loadFuelPrice())
     }
+    // 监听充电记录/行程弹窗反向同步的家充单价或电池容量变更，确保返回设置页实时回显
+    DisposableEffect(vin, vehicleModel) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            when (key) {
+                "electricity_price" -> electricityPrice = store.loadElectricityPrice()
+                "battery_capacity_$vin" -> batteryCapacity = store.loadBatteryCapacityKwh(vin, vehicleModel)
+                "fuel_tank_capacity_$vin" -> fuelTankCapacity = store.loadFuelTankCapacityLiters(vin, vehicleModel)
+                "fuel_price" -> fuelPrice = store.loadFuelPrice()
+            }
+        }
+        store.registerListener(listener)
+        onDispose { store.unregisterListener(listener) }
+    }
     var expanded by rememberSaveable { mutableStateOf(false) }
     val arrowRotation by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
@@ -3186,15 +3200,15 @@ private fun TripLogConfigCard(
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        if (isReev) "油电容量与能耗单价配置" else "电池容量和电费单价配置",
+                        if (isReev) "油电容量与能耗单价配置" else "电池电费配置",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
                         if (isReev) {
-                            "电池 ${"%.1f".format(batteryCapacity)} kWh · 油箱 ${"%.0f".format(fuelTankCapacity)}L · 电价 ¥${"%.2f".format(electricityPrice)}"
+                            "电池 ${"%.1f".format(batteryCapacity)} kWh · 油箱 ${"%.0f".format(fuelTankCapacity)}L · 家充单价 ¥${"%.2f".format(electricityPrice)}"
                         } else {
-                            "电池容量 ${"%.1f".format(batteryCapacity)} kWh · 电费单价 ¥${"%.2f".format(electricityPrice)}/度"
+                            "电池容量${"%.1f".format(batteryCapacity)}kWh·家充单价¥${"%.2f".format(electricityPrice)}/度，快充单价在充电记录中单独设置"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -3219,7 +3233,7 @@ private fun TripLogConfigCard(
                         .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f))
                 )
 
-                // 配置项 1: 动力电池容量
+                // 配置项 1: 电池容量
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3230,7 +3244,7 @@ private fun TripLogConfigCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "动力电池容量",
+                        text = "电池容量",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium
                     )
@@ -3260,7 +3274,7 @@ private fun TripLogConfigCard(
                     }
                 }
 
-                // 配置项 2: 充电电费单价
+                // 配置项 2: 家充单价
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3271,7 +3285,7 @@ private fun TripLogConfigCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "充电电费单价",
+                        text = "家充单价",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium
                     )
@@ -3394,7 +3408,7 @@ private fun TripLogConfigCard(
         var tempCapacityStr by remember { mutableStateOf(String.format(java.util.Locale.US, "%.1f", batteryCapacity)) }
         AlertDialog(
             onDismissRequest = { showBatteryDialog = false },
-            title = { Text("设置动力电池总容量", fontWeight = FontWeight.Bold) },
+            title = { Text("设置电池容量", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("请输入车辆动力电池的标称/额定容量（kWh），用于根据电量百分比计算消耗电量与百公里电耗：", style = MaterialTheme.typography.bodySmall)
@@ -3465,10 +3479,10 @@ private fun TripLogConfigCard(
         var tempPriceStr by remember { mutableStateOf(String.format(java.util.Locale.US, "%.2f", electricityPrice)) }
         AlertDialog(
             onDismissRequest = { showPriceDialog = false },
-            title = { Text("设置充电电费单价", fontWeight = FontWeight.Bold) },
+            title = { Text("设置家充单价", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("用于计算单次行程电费花费（支持家充谷电或公充均价）：", style = MaterialTheme.typography.bodySmall)
+                    Text("用于计算单次行程电费花费（快充单价请在充电记录中单独设置）：", style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(
                         value = tempPriceStr,
                         onValueChange = { input ->

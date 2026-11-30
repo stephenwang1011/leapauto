@@ -957,11 +957,12 @@ class ControlWidget : AppWidgetProvider() {
                     false
                 )
             )
-            val darkTheme = widgetEffectiveDarkTheme(context)
-            val unitColor = if (isTransparentMicrocrystal(context)) {
-                if (darkTheme) onSurface else ContextCompat.getColor(themeCtx, R.color.widget_on_surface_high_contrast)
-            } else onSurfaceVariant
-            // 与主界面严格对齐：公里数大字为沉稳白/炭黑，单位为次级文字灰，仅百分比显示当前状态能量色
+            val unitColor = ContextCompat.getColor(
+                themeCtx,
+                if (isTransparentMicrocrystal(context)) R.color.widget_on_surface_high_contrast
+                else R.color.widget_on_surface_variant
+            )
+            // 与主界面严格对齐：公里数大字为沉稳白/炭黑；层峦叠嶂透明微晶下单位提亮为高对比度纯白/纯黑，其余保持次级文字灰
             views.setTextColor(R.id.txtWRange, onSurface)
             views.setTextColor(R.id.txtWRangeUnit, unitColor)
             val cleanSoc = (socText?.takeIf { it.isNotBlank() } ?: if (soc != null) "$progress%" else "")
@@ -1020,6 +1021,20 @@ class ControlWidget : AppWidgetProvider() {
             darkTheme: Boolean = widgetEffectiveDarkTheme(context)
         ): Int {
             val store = SessionStore(context)
+            val (effectiveThemeId, hasThemeBackground) = resolveActiveThemeBackgroundState(context, store)
+            return widgetStatusPillBackgroundResource(
+                darkTheme = darkTheme,
+                opacity = store.loadWidgetOpacity(),
+                bgStyle = store.loadWidgetBackgroundStyle(),
+                effectiveThemeId = effectiveThemeId,
+                hasThemeBackground = hasThemeBackground
+            )
+        }
+
+        private fun resolveActiveThemeBackgroundState(
+            context: Context,
+            store: SessionStore = SessionStore(context)
+        ): Pair<String, Boolean> {
             val vin = store.load().selectedVin
             val activeThemeId = ThemeManager.getActiveThemeId(context, vin)
             val is3dSupported = ThemeManager.isVehicle3DSupported(context, vin)
@@ -1034,13 +1049,7 @@ class ControlWidget : AppWidgetProvider() {
                         (file3d != null && file3d.exists() && file3d.length() > 0L)
                 }
             }
-            return widgetStatusPillBackgroundResource(
-                darkTheme = darkTheme,
-                opacity = store.loadWidgetOpacity(),
-                bgStyle = store.loadWidgetBackgroundStyle(),
-                effectiveThemeId = effectiveThemeId,
-                hasThemeBackground = hasThemeBackground
-            )
+            return effectiveThemeId to hasThemeBackground
         }
 
         internal fun widgetStatusColorResource(text: String?): Int = when {
@@ -1283,11 +1292,32 @@ class ControlWidget : AppWidgetProvider() {
             views.setInt(R.id.widgetRoot, "setBackgroundResource", 0)
         }
 
+        internal fun isOriginalThemeTransparentMicrocrystal(
+            hasThemeBackground: Boolean,
+            bgStyle: Int,
+            opacity: Int
+        ): Boolean = !hasThemeBackground &&
+            bgStyle == SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL &&
+            opacity < SessionStore.WIDGET_OPACITY_OPAQUE
+
+        internal fun secondaryTextColorResource(
+            hasThemeBackground: Boolean,
+            bgStyle: Int,
+            opacity: Int
+        ): Int = if (isOriginalThemeTransparentMicrocrystal(hasThemeBackground, bgStyle, opacity)) {
+            R.color.widget_on_surface_high_contrast
+        } else {
+            R.color.widget_on_surface_variant
+        }
+
         internal fun isTransparentMicrocrystal(context: Context): Boolean {
             val store = SessionStore(context)
-            val opacity = store.loadWidgetOpacity()
-            val bgStyle = store.loadWidgetBackgroundStyle()
-            return bgStyle == SessionStore.WIDGET_BG_STYLE_MICROCRYSTAL && opacity == 25
+            val (_, hasThemeBackground) = resolveActiveThemeBackgroundState(context, store)
+            return isOriginalThemeTransparentMicrocrystal(
+                hasThemeBackground = hasThemeBackground,
+                bgStyle = store.loadWidgetBackgroundStyle(),
+                opacity = store.loadWidgetOpacity()
+            )
         }
 
         private fun applyStaticAppearance(context: Context, views: RemoteViews) {
@@ -1295,9 +1325,11 @@ class ControlWidget : AppWidgetProvider() {
             val onSurfaceVariant = ContextCompat.getColor(context, R.color.widget_on_surface_variant)
             val actionIcon = ContextCompat.getColor(context, R.color.widget_action_icon)
             val darkTheme = widgetEffectiveDarkTheme(context)
-            val secondaryText = if (isTransparentMicrocrystal(context)) {
-                if (darkTheme) onSurface else ContextCompat.getColor(context, R.color.widget_on_surface_high_contrast)
-            } else onSurfaceVariant
+            val secondaryText = ContextCompat.getColor(
+                context,
+                if (isTransparentMicrocrystal(context)) R.color.widget_on_surface_high_contrast
+                else R.color.widget_on_surface_variant
+            )
             views.setTextColor(R.id.txtWTitle, onSurface)
             views.setTextColor(R.id.txtWUpdated, secondaryText)
             views.setTextColor(R.id.txtWRange, onSurface)

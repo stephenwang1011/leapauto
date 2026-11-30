@@ -45,9 +45,17 @@ class SettingsLayoutTest {
     fun `trip log config card renders informative subtitle with capacity and pricing`() {
         val screenSource = readScreenSource()
         val tripCardSource = screenSource.substringAfter("private fun TripLogConfigCard(").substringBefore("// 展开内容")
+        val tripCardBody = screenSource.substringAfter("private fun TripLogConfigCard(").substringBefore("// 弹窗 3:")
 
         assertTrue("Trip card must include capacity in subtitle", tripCardSource.contains("batteryCapacity"))
         assertTrue("Trip card must include electricity price in subtitle", tripCardSource.contains("electricityPrice"))
+        assertTrue("Trip card title should be 电池电费配置", tripCardSource.contains("\"电池电费配置\""))
+        assertTrue(
+            "Trip card subtitle should describe home charge price and fast charge note",
+            tripCardSource.contains("kWh·家充单价¥") && tripCardSource.contains("快充单价在充电记录中单独设置")
+        )
+        assertTrue("Battery row label should be 电池容量", tripCardBody.contains("text = \"电池容量\""))
+        assertTrue("Home price row label should be 家充单价", tripCardBody.contains("text = \"家充单价\""))
     }
 
     @Test

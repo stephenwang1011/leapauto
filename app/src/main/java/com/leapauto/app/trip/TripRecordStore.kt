@@ -6,7 +6,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 class TripRecordStore(context: Context) {
-    private val prefs = context.getSharedPreferences("leapauto_trip_records", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext ?: context
+    private val prefs = appContext.getSharedPreferences("leapauto_trip_records", Context.MODE_PRIVATE)
 
     @Synchronized
     fun loadRecords(vin: String): List<TripRecord> {
@@ -148,13 +149,18 @@ class TripRecordStore(context: Context) {
     }
 
     fun loadElectricityPrice(): Double {
-        val f = prefs.getFloat("electricity_price", 0.58f)
-        return String.format(java.util.Locale.US, "%.2f", f).toDoubleOrNull() ?: 0.58
+        val f = prefs.getFloat("electricity_price", DEFAULT_ELECTRICITY_PRICE.toFloat())
+        return String.format(java.util.Locale.US, "%.2f", f).toDoubleOrNull() ?: DEFAULT_ELECTRICITY_PRICE
     }
 
-    fun saveElectricityPrice(price: Double) {
+    /** 保存设置中的家充单价，默认同步更新充电记录中的慢充默认单价（不影响已单独修改过的单笔充电记录）。 */
+    fun saveElectricityPrice(price: Double, syncSlowChargeDefault: Boolean = true) {
         val rounded = String.format(java.util.Locale.US, "%.2f", price.coerceIn(0.1, 5.0)).toFloat()
         prefs.edit().putFloat("electricity_price", rounded).apply()
+        if (syncSlowChargeDefault) {
+            com.leapauto.app.charge.ChargePriceStore(appContext)
+                .saveDefaultSlowPrice(rounded.toDouble(), syncHomePrice = false)
+        }
     }
 
     fun loadFuelPrice(): Double {
@@ -182,6 +188,7 @@ class TripRecordStore(context: Context) {
     }
 
     companion object {
+        const val DEFAULT_ELECTRICITY_PRICE = 0.58
         const val DEFAULT_FUEL_PRICE = 8.35 // 2026年11月全国 92号汽油最新均价 8.35 元/L
         internal const val MISSING_END_LOCATION_BACKFILL_WINDOW_MS = 12 * 60 * 60 * 1000L
 
